@@ -27,6 +27,7 @@ require_once __DIR__ . '/../backup_manifest.php';
 require_once __DIR__ . '/../backup_environment.php';
 require_once __DIR__ . '/../backup_full.php';
 require_once __DIR__ . '/../backup_validate.php';
+require_once __DIR__ . '/../backup_schema_contract.php';
 
 const ORANGE_RESTORE_SHADOW_RECORD_VERSION = '3B.3B4-v2-shadow-target';
 const ORANGE_RESTORE_SHADOW_REPORT_FILE = 'shadow_restore_report.json';
@@ -38,8 +39,8 @@ const ORANGE_RESTORE_ENV_SHADOW_DB = 'ORANGE_RESTORE_SHADOW_DB';
 const ORANGE_RESTORE_SHADOW_CHARSET = 'utf8mb4';
 const ORANGE_RESTORE_SHADOW_COLLATION = 'utf8mb4_unicode_ci';
 const ORANGE_RESTORE_SHADOW_AUTO_PREFIX = 'orange_restore_shadow_';
-/** Expected Schema for Step-7 source import (Owner 2026-08-11). */
-const ORANGE_RESTORE_SHADOW_EXPECTED_SCHEMA_REVISION = 124;
+/** Same revision contract as package Verify/DRV, including post-import verification. */
+define('ORANGE_RESTORE_SHADOW_EXPECTED_SCHEMA_REVISION', orange_backup_expected_schema_revision());
 /** Owner-safe Step-7 shadow DB target unavailable (no env/DB name leakage). */
 if (!defined('ORANGE_RESTORE_STEP7_SHADOW_DB_TARGET_UNAVAILABLE')) {
     define('ORANGE_RESTORE_STEP7_SHADOW_DB_TARGET_UNAVAILABLE', 'STEP7_SHADOW_DB_TARGET_UNAVAILABLE');
@@ -68,7 +69,7 @@ function orange_restore_shadow_operator_message_ar(string $code): string
         'source_package_missing' => 'تعذر استيراد بيانات الحزمة إلى قاعدة الظل. الحزمة المصدر غير موجودة.',
         'source_package_unreadable' => 'تعذر استيراد بيانات الحزمة إلى قاعدة الظل. الحزمة غير قابلة للقراءة.',
         'source_rollback_package_swap' => 'تعذر بدء استعادة قاعدة الظل. حزمة الرجوع ليست مصدر الاستيراد.',
-        'source_package_schema_mismatch' => 'تعذر التحقق من قاعدة الظل بعد الاستيراد. إصدار المخطط غير متوافق.',
+        'source_package_schema_mismatch' => 'تعذر بدء استعادة قاعدة الظل. إصدار مخطط الحزمة غير متوافق.',
         'source_package_health_failed' => 'تعذر استيراد بيانات الحزمة إلى قاعدة الظل. صحة الحزمة غير مقبولة.',
         'source_package_checksum_failed' => 'تعذر استيراد بيانات الحزمة إلى قاعدة الظل. فشل التحقق من المجاميع.',
         'source_package_verify_failed' => 'تعذر استيراد بيانات الحزمة إلى قاعدة الظل. فشل التحقق الكامل.',

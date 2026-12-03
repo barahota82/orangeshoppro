@@ -64,6 +64,7 @@ if (!defined('ORANGE_RESTORE_STEP7_SHADOW_DB_CAPABILITY_UNAVAILABLE')) {
     define('ORANGE_RESTORE_STEP7_SHADOW_DB_CAPABILITY_UNAVAILABLE', 'STEP7_SHADOW_DB_CAPABILITY_UNAVAILABLE');
 }
 const ORANGE_RESTORE_STEP7_UNKNOWN_START_FAILURE = 'STEP7_UNKNOWN_START_FAILURE';
+const ORANGE_RESTORE_STEP7_SOURCE_PACKAGE_SCHEMA_MISMATCH = 'STEP7_SOURCE_PACKAGE_SCHEMA_MISMATCH';
 /** Owner readiness token — only when all Step-7 gates are proven green. */
 const ORANGE_RESTORE_STEP7_READY_FOR_CONTROLLED_ATTEMPT = 'READY_FOR_CONTROLLED_STEP7_ATTEMPT';
 /** Owner readiness token — private engine binary discoverable; provision not yet done (zero-mutation). */
@@ -1520,6 +1521,7 @@ function orange_restore_center_step7_operator_reason_ar(string $safeCode): strin
         ORANGE_RESTORE_STEP7_CURRENT_CAPTURE_CAPABILITY_NOT_READY => orange_restore_private_engine_operator_reason_ar(ORANGE_RESTORE_STEP7_CURRENT_CAPTURE_CAPABILITY_NOT_READY),
         ORANGE_RESTORE_STEP7_PARENT_WORKER_RUNTIME_MISMATCH => orange_restore_private_engine_operator_reason_ar(ORANGE_RESTORE_STEP7_PARENT_WORKER_RUNTIME_MISMATCH),
         ORANGE_RESTORE_STEP7_SOURCE_PACKAGE_NOT_READY => orange_restore_private_engine_operator_reason_ar(ORANGE_RESTORE_STEP7_SOURCE_PACKAGE_NOT_READY),
+        ORANGE_RESTORE_STEP7_SOURCE_PACKAGE_SCHEMA_MISMATCH => 'إصدار مخطط الحزمة لا يطابق الإصدار المعتمد للاستعادة. لم يبدأ فحص SQL أو الاستيراد.',
         ORANGE_RESTORE_STEP7_GENUINE_ACTIVE_ATTEMPT => orange_restore_private_engine_operator_reason_ar(ORANGE_RESTORE_STEP7_GENUINE_ACTIVE_ATTEMPT),
         ORANGE_RESTORE_STEP7_SQL_DUMP_CANONICAL_PREAMBLE_UNSUPPORTED => function_exists('orange_restore_private_sql_operator_reason_ar')
             ? orange_restore_private_sql_operator_reason_ar(ORANGE_RESTORE_STEP7_SQL_DUMP_CANONICAL_PREAMBLE_UNSUPPORTED)
@@ -1724,13 +1726,46 @@ function orange_restore_step7_runtime_install_mutex_status_readonly(string $proj
 }
 
 /**
- * Authoritative read-only Step-7 retry preflight (zero filesystem/job writes).
+ * A first attempt has no persisted shadow execution evidence. An unreadable
+ * directory or malformed prior record must never be treated as an empty job.
+ */
+function orange_restore_center_step7_is_first_attempt(
+    string $workRoot,
+    string $jobId,
+    array $job
+): bool {
+    if (($job['status'] ?? '') !== ORANGE_RESTORE_FW_STATUS_PRE_RESTORE_BACKUP_READY
+        || !empty($job['execution_started'])
+        || !empty($job['shadow_restore_file'])
+        || !empty($job['shadow_restore_status'])) {
+        return false;
+    }
+    $jobDir = orange_restore_fw_job_directory($workRoot, $jobId);
+    $entries = @scandir($jobDir);
+    if (!is_array($entries)) {
+        return false;
+    }
+    foreach ($entries as $entry) {
+        if ($entry === ORANGE_RESTORE_PRIVATE_ENGINE_DIRNAME
+            || str_starts_with($entry, 'shadow_restore')
+            || str_starts_with($entry, 'shadow_worker_')
+            || str_starts_with($entry, 'orchestrator_shadow_db')
+            || $entry === ORANGE_RESTORE_SHADOW_LOCK_FILE) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
+ * Authoritative read-only Step-7 first-attempt/retry preflight (zero filesystem/job writes).
  * Used by diagnostic readiness, private-engine trace, button authority, and request mutation gate.
  *
  * @return array<string, mixed>
  */
 /**
- * Authoritative Step 7 retry preflight (read-only).
+ * Authoritative Step 7 first-attempt/retry preflight (read-only).
  *
  * @param array{
  *   include_sql_package_scan?:bool
@@ -1820,6 +1855,8 @@ function orange_restore_step7_retry_preflight(
     $terminalReady = $status === ORANGE_RESTORE_FW_STATUS_SHADOW_RESTORE_READY;
     $latestTerminal = $terminalFailed || $terminalReady || !empty($attemptCtx['latest_attempt_terminal']);
     $requestable = !empty($pub['shadow_restore_requestable']);
+    $firstAttempt = $requestable && $meta === []
+        && orange_restore_center_step7_is_first_attempt($workRoot, $jobId, $job);
     $step8Locked = empty($pub['is_shadow_restore_ready']) && !$terminalReady;
     $token = (string) ($engine['ready_token'] ?? '');
     $datadirState = (string) ($engine['datadir_state'] ?? 'ABSENT');
@@ -1890,6 +1927,7 @@ function orange_restore_step7_retry_preflight(
                     $fpOk = trim((string) ($src['fingerprint'] ?? '')) !== '' ? 'yes' : 'unknown';
                     $sumOk = 'unknown';
                     if ($dumpPath !== '' && is_file($dumpPath)) {
+                        $sqlCertificate['scan_invoked'] = true;
                         $sqlCertificate = orange_restore_sql_compat_scan_package(
                             $dumpPath,
                             $manifest,
@@ -1916,13 +1954,34 @@ function orange_restore_step7_retry_preflight(
                         // Never expose raw names in public preflight.
                         unset($sqlCertificate['internal_classification']);
                     }
+                } else {
+                    $sourceCode = (string) ($src['code'] ?? '');
+                    $safeSourceCodes = [
+                        'source_package_missing', 'source_package_unreadable',
+                        'source_rollback_package_swap', 'package_type_mismatch',
+                        'source_package_schema_mismatch', 'dump_file_missing',
+                        'source_package_health_failed', 'source_package_checksum_failed',
+                        'source_package_verify_failed', 'source_package_drv_failed',
+                        'source_package_fingerprint_mismatch',
+                    ];
+                    $sqlCertificate['source_rejection_code'] = in_array($sourceCode, $safeSourceCodes, true)
+                        ? $sourceCode : 'source_package_rejected';
+                    $sqlCertificate['final_compatibility_classification'] = 'SOURCE_PACKAGE_REJECTED';
+                    $sqlCertificate['exact_not_ready_reason'] = $sourceCode === 'source_package_schema_mismatch'
+                        ? ORANGE_RESTORE_STEP7_SOURCE_PACKAGE_SCHEMA_MISMATCH
+                        : ORANGE_RESTORE_STEP7_SOURCE_PACKAGE_NOT_READY;
                 }
             }
         } catch (Throwable) {
             $sqlCertificate['package_scan_complete'] = false;
-            $sqlCertificate['scan_invoked'] = true;
             $sqlCertificate['deferred_from_status_refresh'] = false;
-            $sqlCertificate['exact_not_ready_reason'] = ORANGE_RESTORE_STEP7_SQL_PACKAGE_SCAN_FAILED;
+            if (!empty($sqlCertificate['scan_invoked'])) {
+                $sqlCertificate['exact_not_ready_reason'] = ORANGE_RESTORE_STEP7_SQL_PACKAGE_SCAN_FAILED;
+            } else {
+                $sqlCertificate['final_compatibility_classification'] = 'SOURCE_PACKAGE_REJECTED';
+                $sqlCertificate['source_rejection_code'] = 'source_package_resolution_failed';
+                $sqlCertificate['exact_not_ready_reason'] = ORANGE_RESTORE_STEP7_SOURCE_PACKAGE_NOT_READY;
+            }
         }
     }
     $sqlCompatOk = !empty($sqlCertificate['compatible']) && !empty($sqlCertificate['package_scan_complete']);
@@ -1984,7 +2043,7 @@ function orange_restore_step7_retry_preflight(
         $code = ORANGE_RESTORE_STEP7_SHADOW_DB_TARGET_UNAVAILABLE;
     } elseif (!$parentTargetMatch && $boundHash !== '') {
         $code = ORANGE_RESTORE_STEP7_PARENT_WORKER_IDENTITY_MISMATCH;
-    } elseif (!$parentRuntimeMatch) {
+    } elseif (!$parentRuntimeMatch && !$firstAttempt) {
         $code = ORANGE_RESTORE_STEP7_PARENT_WORKER_RUNTIME_MISMATCH;
     } elseif (!$sourceReady) {
         $code = ORANGE_RESTORE_STEP7_SOURCE_PACKAGE_NOT_READY;
@@ -2006,7 +2065,21 @@ function orange_restore_step7_retry_preflight(
         ], true)) {
             $code = ORANGE_RESTORE_STEP7_SQL_DUMP_CROSS_DATABASE_REFERENCE;
         }
-    } elseif ($engineReadyIdle
+    } elseif ($firstAttempt
+        && $token === ORANGE_RESTORE_STEP7_READY_FOR_PRIVATE_SHADOW_PROVISIONING
+        && !empty($engine['ok']) && !$engineReadyIdle && !$inflight && !$latestTerminal
+        && $engineServiceState === ORANGE_RESTORE_ENGINE_ABSENT
+        && $processAbsenceProven && empty($active['active'])
+        && $stageMutex === 'absent_or_released'
+        && ($installMutex['status'] ?? '') === 'absent_or_released'
+        && $step8Locked && $identity !== '' && $runtimeVerified && $runtimeCompatible && $runtimePersistable
+        && $sourceReady && $sqlCompatOk && $engineStateCap && $initResultCap
+        && $datadirState === 'ABSENT' && !empty($engine['ownership_proven'])) {
+        // No historical parent/worker binding exists yet. Request will persist it
+        // before the existing pre-spawn identity and claim gates are evaluated.
+        $green = true;
+        $code = 'ok';
+    } elseif (!$firstAttempt && $engineReadyIdle
         && $requestable && !$inflight && $phpAbsenceOk && empty($active['active'])
         && $latestTerminal && $step8Locked && $parentTargetMatch && $parentRuntimeMatch
         && $runtimeVerified && $runtimeCompatible && $runtimePersistable
@@ -2016,12 +2089,12 @@ function orange_restore_step7_retry_preflight(
         $green = true;
         $code = 'ok';
         $token = ORANGE_RESTORE_STEP7_READY_FOR_CONTROLLED_ATTEMPT;
-    } elseif ($token === ORANGE_RESTORE_STEP7_READY_FOR_CONTROLLED_ATTEMPT
+    } elseif (!$firstAttempt && $token === ORANGE_RESTORE_STEP7_READY_FOR_CONTROLLED_ATTEMPT
         && $requestable && !$inflight && ($processAbsenceProven || $phpAbsenceOk) && empty($active['active'])
         && $sqlCompatOk) {
         $green = true;
         $code = 'ok';
-    } elseif ($token === ORANGE_RESTORE_STEP7_READY_FOR_PRIVATE_SHADOW_PROVISIONING
+    } elseif (!$firstAttempt && $token === ORANGE_RESTORE_STEP7_READY_FOR_PRIVATE_SHADOW_PROVISIONING
         && $requestable && !$inflight && $processAbsenceProven && empty($active['active'])
         && $latestTerminal && $step8Locked && $parentTargetMatch && $parentRuntimeMatch
         && $runtimeVerified && $runtimeCompatible && $runtimePersistable
@@ -2068,6 +2141,7 @@ function orange_restore_step7_retry_preflight(
         'filesystem_mutation_count' => 0,
         'process_mutation_count' => 0,
         'state_requestable' => $requestable,
+        'first_attempt' => $firstAttempt,
         'latest_attempt_state' => $status,
         'latest_attempt_terminal' => $latestTerminal,
         'active_attempt' => !empty($active['active']),
@@ -2133,6 +2207,7 @@ function orange_restore_step7_retry_preflight(
                 : [],
             'deferred_from_status_refresh' => !empty($sqlCertificate['deferred_from_status_refresh']),
             'scan_invoked' => !empty($sqlCertificate['scan_invoked']),
+            'source_rejection_code' => (string) ($sqlCertificate['source_rejection_code'] ?? ''),
         ],
         'Step_8_locked' => $step8Locked,
         'step8_locked' => $step8Locked,
