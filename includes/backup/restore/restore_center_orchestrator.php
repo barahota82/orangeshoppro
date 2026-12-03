@@ -985,7 +985,7 @@ function orange_restore_center_assert_worker_stage_allowed(array $job, string $w
  * @param array<string, mixed>|null $claim
  * @param array<string, mixed> $job
  */
-function orange_restore_center_claim_blocks_schedule(?array $claim, array $job, string $workerKey): bool
+function orange_restore_center_claim_blocks_schedule(?array $claim, array $job, string $workerKey, ?bool $knownAlive = null): bool
 {
     if ($claim === null) {
         return false;
@@ -999,10 +999,6 @@ function orange_restore_center_claim_blocks_schedule(?array $claim, array $job, 
     $schedMap = orange_restore_center_worker_schedulable_statuses_map();
     $inflight = $inflightMap[$workerKey] ?? [];
     $schedulable = $schedMap[$workerKey] ?? [];
-    $pid = (int) ($claim['pid'] ?? 0);
-    $alive = orange_restore_center_process_alive($pid);
-    $startedAt = strtotime((string) ($claim['started_at'] ?? ''));
-    $age = $startedAt === false ? 0 : (time() - $startedAt);
     $inInflight = in_array($status, $inflight, true);
     $inSchedulable = in_array($status, $schedulable, true);
 
@@ -1010,6 +1006,22 @@ function orange_restore_center_claim_blocks_schedule(?array $claim, array $job, 
     if (!$inInflight && !$inSchedulable) {
         return false;
     }
+
+    $pid = (int) ($claim['pid'] ?? 0);
+    if ($knownAlive !== null) {
+        $alive = $knownAlive;
+    } elseif ($workerKey === 'shadow_db') {
+        // Claims may briefly hold the launcher PID: only proven absence can release it.
+        // Unknown/denied inspection stays busy, with no unbounded tasklist fallback.
+        $inspect = function_exists('orange_restore_private_engine_bounded_pid_inspect')
+            ? orange_restore_private_engine_bounded_pid_inspect($pid)
+            : [];
+        $alive = ($inspect['status'] ?? '') !== 'NOT_ALIVE_PROVEN';
+    } else {
+        $alive = orange_restore_center_process_alive($pid);
+    }
+    $startedAt = strtotime((string) ($claim['started_at'] ?? ''));
+    $age = $startedAt === false ? 0 : (time() - $startedAt);
 
     $failedMap = orange_restore_center_worker_dispatch_failure_status_map();
     $failedStatus = (string) ($failedMap[$workerKey] ?? '');
@@ -1780,10 +1792,39 @@ function orange_restore_step7_retry_preflight(
     string $jobId,
     array $options = []
 ): array {
+    // Status hydration and explicit diagnostics share the same no-spawn boundary,
+    // including runtime discovery and the nested private-engine preflight.
+    $skipSpawn = !empty($options['diagnostic_skip_process_spawn'])
+        || (array_key_exists('include_sql_package_scan', $options) && !$options['include_sql_package_scan']);
+    if (!$skipSpawn) {
+        return orange_restore_step7_retry_preflight_body($projectRoot, $workRoot, $jobId, $options);
+    }
+    $hadFlag = array_key_exists('orange_restore_diagnostic_forbid_process_spawn', $GLOBALS);
+    $previous = $GLOBALS['orange_restore_diagnostic_forbid_process_spawn'] ?? null;
+    $GLOBALS['orange_restore_diagnostic_forbid_process_spawn'] = true;
+    try {
+        return orange_restore_step7_retry_preflight_body($projectRoot, $workRoot, $jobId, $options);
+    } finally {
+        if ($hadFlag) {
+            $GLOBALS['orange_restore_diagnostic_forbid_process_spawn'] = $previous;
+        } else {
+            unset($GLOBALS['orange_restore_diagnostic_forbid_process_spawn']);
+        }
+    }
+}
+
+/** @return array<string, mixed> */
+function orange_restore_step7_retry_preflight_body(
+    string $projectRoot,
+    string $workRoot,
+    string $jobId,
+    array $options = []
+): array {
     $includeSqlPackageScan = array_key_exists('include_sql_package_scan', $options)
         ? (bool) $options['include_sql_package_scan']
         : true;
-    $diagnosticSkipProcessSpawn = !empty($options['diagnostic_skip_process_spawn']);
+    $diagnosticSkipProcessSpawn = !empty($options['diagnostic_skip_process_spawn'])
+        || !empty($GLOBALS['orange_restore_diagnostic_forbid_process_spawn']);
     if (!function_exists('orange_restore_private_engine_public_readiness')) {
         require_once __DIR__ . '/restore_private_shadow_engine.php';
     }

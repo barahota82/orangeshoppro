@@ -450,7 +450,9 @@ function orange_restore_private_engine_resolve_runtime(
     }
 
     // 2) Trusted local service/registry executable (read-only; never alter service).
-    $svc = orange_restore_private_engine_discover_local_service_binaries();
+    $svc = empty($GLOBALS['orange_restore_diagnostic_forbid_process_spawn'])
+        ? orange_restore_private_engine_discover_local_service_binaries()
+        : ['ok' => false];
     if ($svc['ok'] ?? false) {
         return array_merge($base, $svc, [
             'ok' => true,
@@ -692,7 +694,156 @@ const ORANGE_RESTORE_PE_PID_INSPECTION_UNAVAILABLE = 'INSPECTION_UNAVAILABLE';
 const ORANGE_RESTORE_PE_PID_UNKNOWN = 'UNKNOWN';
 
 /**
- * Bounded read-only OS inspect for a single PID (≤2000ms).
+ * Capture a short inspection command, never a restore worker or DB daemon.
+ * Direct argv owns the probe process (no cmd.exe wrapper / exec fallback).
+ * Files avoid Windows pipe reads that can block despite stream_set_blocking(false).
+ * Only a confirmed stopped child may be closed or have its captures removed.
+ *
+ * @param list<string> $command
+ * @return array<string, mixed>
+ */
+function orange_restore_step7_process_probe_capture(array $command, int $budgetMs = 2000): array
+{
+    $result = ['started' => false, 'exit_code' => -1, 'stdout' => '', 'stderr' => '',
+        'timed_out' => false, 'stop_confirmed' => false, 'output_truncated' => false];
+    if (!empty($GLOBALS['orange_restore_diagnostic_forbid_process_spawn'])
+        || !empty($GLOBALS['orange_restore_step7_process_probe_unconfirmed']) || $command === [] || $budgetMs <= 0) {
+        return $result;
+    }
+    foreach (['proc_open', 'proc_get_status', 'proc_terminate', 'proc_close', 'hrtime'] as $fn) {
+        if (!function_exists($fn)) {
+            return $result;
+        }
+    }
+    $stdoutPath = @tempnam(sys_get_temp_dir(), 'orange_s7_out_');
+    $stderrPath = @tempnam(sys_get_temp_dir(), 'orange_s7_err_');
+    if ($stdoutPath === false || $stderrPath === false) {
+        if (is_string($stdoutPath)) { @unlink($stdoutPath); }
+        if (is_string($stderrPath)) { @unlink($stderrPath); }
+        return $result;
+    }
+    $process = null;
+    $started = hrtime(true);
+    $deadline = $started + min($budgetMs, 5000) * 1000000;
+    try {
+        $process = @proc_open($command, [
+            0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'],
+            1 => ['file', $stdoutPath, 'wb'],
+            2 => ['file', $stderrPath, 'wb'],
+        ], $pipes, null, null, ['bypass_shell' => true, 'suppress_errors' => true]);
+        if (!is_resource($process)) {
+            return $result;
+        }
+        $result['started'] = true;
+        while (true) {
+            $status = @proc_get_status($process);
+            $result['timed_out'] = hrtime(true) >= $deadline;
+            if (!is_array($status)) {
+                break;
+            }
+            $result['pid'] = (int) ($status['pid'] ?? 0);
+            if ($status['running'] === false) {
+                $result['stop_confirmed'] = true;
+                // PHP 8.2 proc_close may return -1 after this first terminal status.
+                $result['exit_code'] = (int) ($status['exitcode'] ?? -1);
+                break;
+            }
+            if ($result['timed_out']) {
+                break;
+            }
+            usleep(20000);
+        }
+    } catch (Throwable) {
+        $result['stderr'] = 'process_probe_capture_failed';
+    } finally {
+        if (is_resource($process)) {
+            if (!$result['stop_confirmed']) {
+                // This handle belongs only to the short inspection child, not the PID being inspected.
+                @proc_terminate($process, 9);
+                $stopDeadline = hrtime(true) + 500000000;
+                do {
+                    $status = @proc_get_status($process);
+                    if (is_array($status) && $status['running'] === false) {
+                        $result['stop_confirmed'] = true;
+                        break;
+                    }
+                    usleep(20000);
+                } while (hrtime(true) < $stopDeadline);
+                // A child stopped by us can never be a successful inspection.
+                $result['exit_code'] = -1;
+            }
+            if ($result['stop_confirmed']) {
+                @proc_close($process);
+            }
+            // PHP 8.2's normal resource destructor does not wait; proc_close does.
+            // Release an unconfirmed handle without an unbounded wait or claiming it stopped.
+            unset($process);
+        }
+        if (!$result['started'] || $result['stop_confirmed']) {
+            $out = @file_get_contents($stdoutPath, false, null, 0, 65537);
+            $err = @file_get_contents($stderrPath, false, null, 0, 65537);
+            if ($out === false || $err === false) {
+                $result['exit_code'] = -1;
+            }
+            $result['output_truncated'] = strlen((string) $out) > 65536 || strlen((string) $err) > 65536;
+            $result['stdout'] = substr((string) $out, 0, 65536);
+            $result['stderr'] .= substr((string) $err, 0, 65536);
+            @unlink($stdoutPath);
+            @unlink($stderrPath);
+        } else {
+            // Internal evidence only. Callers never expose paths/PIDs in public readiness.
+            $result['capture_paths'] = [$stdoutPath, $stderrPath];
+            $GLOBALS['orange_restore_step7_process_probe_unconfirmed'] = true;
+        }
+        $result['elapsed_ms'] = (int) ((hrtime(true) - $started) / 1000000);
+    }
+    return $result;
+}
+
+/** @return list<string>|null */
+function orange_restore_step7_process_probe_lines(array $capture): ?array
+{
+    if (($capture['started'] ?? false) !== true || ($capture['stop_confirmed'] ?? false) !== true
+        || ($capture['timed_out'] ?? true) !== false || ($capture['output_truncated'] ?? false) !== false
+        || ($capture['exit_code'] ?? -1) !== 0 || trim((string) ($capture['stderr'] ?? '')) !== '') {
+        return null;
+    }
+    $lines = preg_split('/\r\n|\n|\r/', trim((string) ($capture['stdout'] ?? '')));
+    if (!is_array($lines) || array_pop($lines) !== 'DONE' || in_array('DONE', $lines, true)) {
+        return null;
+    }
+    return $lines;
+}
+
+/** @return array{inspection_available:bool,php_job_match:bool,db_job_match:bool} */
+function orange_restore_step7_process_probe_result(array $capture): array
+{
+    $empty = ['inspection_available' => false, 'php_job_match' => false, 'db_job_match' => false];
+    $lines = orange_restore_step7_process_probe_lines($capture);
+    if ($lines === null || array_diff($lines, ['MATCH_PHP', 'MATCH_DB']) !== []) {
+        return $empty;
+    }
+    return ['inspection_available' => true,
+        'php_job_match' => in_array('MATCH_PHP', $lines, true),
+        'db_job_match' => in_array('MATCH_DB', $lines, true)];
+}
+
+function orange_restore_step7_pid_probe_result(array $capture): string
+{
+    $lines = orange_restore_step7_process_probe_lines($capture);
+    if ($lines === null || count($lines) !== 1) {
+        return ORANGE_RESTORE_PE_PID_UNKNOWN;
+    }
+    return match ($lines[0]) {
+        'NONE' => ORANGE_RESTORE_PE_PID_NOT_ALIVE_PROVEN,
+        'MATCH' => ORANGE_RESTORE_PE_PID_ALIVE_MATCHING,
+        'MISMATCH' => ORANGE_RESTORE_PE_PID_ALIVE_IDENTITY_MISMATCH,
+        default => ORANGE_RESTORE_PE_PID_UNKNOWN,
+    };
+}
+
+/**
+ * Read-only PID inspection: 2000ms probe budget plus at most 500ms stop confirmation.
  * Never kill/start/stop/mutate PID, datadir, lock, job, or audit.
  * Never maps UNKNOWN or INSPECTION_UNAVAILABLE to process absence.
  *
@@ -713,6 +864,11 @@ function orange_restore_private_engine_bounded_pid_inspect(int $pid, array $expe
             'elapsed_ms' => (int) round((microtime(true) - $started) * 1000),
         ];
     };
+
+    if (!empty($GLOBALS['orange_restore_diagnostic_forbid_process_spawn'])
+        || !empty($GLOBALS['orange_restore_step7_process_probe_unconfirmed'])) {
+        return $finish(ORANGE_RESTORE_PE_PID_INSPECTION_UNAVAILABLE, false);
+    }
 
     if (isset($GLOBALS['orange_restore_private_engine_bounded_pid_inspect_override'])) {
         $override = $GLOBALS['orange_restore_private_engine_bounded_pid_inspect_override'];
@@ -752,13 +908,18 @@ function orange_restore_private_engine_bounded_pid_inspect(int $pid, array $expe
         $cl = strtolower($cmdline);
         $nm = strtolower($procName);
         if ($nameRegex !== '') {
-            $hay = trim($nm . ' ' . $cl);
-            if ($hay === '' || @preg_match('/' . $nameRegex . '/i', $hay) !== 1) {
+            if ($nm === '') {
+                return ORANGE_RESTORE_PE_PID_UNKNOWN;
+            }
+            if (@preg_match('/' . $nameRegex . '/i', $nm) !== 1) {
                 return ORANGE_RESTORE_PE_PID_ALIVE_IDENTITY_MISMATCH;
             }
         }
         foreach ($needles as $n) {
-            if ($cl === '' || !str_contains($cl, $n)) {
+            if ($cl === '') {
+                return ORANGE_RESTORE_PE_PID_UNKNOWN;
+            }
+            if (!str_contains($cl, $n)) {
                 return ORANGE_RESTORE_PE_PID_ALIVE_IDENTITY_MISMATCH;
             }
         }
@@ -769,7 +930,8 @@ function orange_restore_private_engine_bounded_pid_inspect(int $pid, array $expe
     if (function_exists('posix_kill')) {
         $alive = @posix_kill($pid, 0);
         if (!$alive) {
-            return $finish(ORANGE_RESTORE_PE_PID_NOT_ALIVE_PROVEN, true);
+            $absent = function_exists('posix_get_last_error') && posix_get_last_error() === 3;
+            return $finish($absent ? ORANGE_RESTORE_PE_PID_NOT_ALIVE_PROVEN : ORANGE_RESTORE_PE_PID_UNKNOWN, $absent);
         }
         if ($nameRegex === '' && $needles === []) {
             return $finish(ORANGE_RESTORE_PE_PID_ALIVE_MATCHING, true);
@@ -781,110 +943,38 @@ function orange_restore_private_engine_bounded_pid_inspect(int $pid, array $expe
             ? trim((string) @file_get_contents('/proc/' . $pid . '/comm'))
             : '';
 
-        return $finish($identityFromCmdline($cl, $comm), true);
+        $status = $identityFromCmdline($cl, $comm);
+        return $finish($status, $status !== ORANGE_RESTORE_PE_PID_UNKNOWN);
     }
 
     if (PHP_OS_FAMILY !== 'Windows') {
         return $finish(ORANGE_RESTORE_PE_PID_INSPECTION_UNAVAILABLE, false);
     }
 
-    if (!function_exists('exec') && !(function_exists('orange_backup_run_command_capture'))) {
+    if (!function_exists('proc_open')) {
         return $finish(ORANGE_RESTORE_PE_PID_INSPECTION_UNAVAILABLE, false);
     }
 
-    $stdout = '';
-    if (function_exists('orange_backup_run_command_capture')) {
-        $cap = orange_backup_run_command_capture(['tasklist', '/FI', 'PID eq ' . $pid, '/NH'], 2);
-        $stdout = (string) ($cap['stdout'] ?? '');
-        $stderr = strtolower((string) ($cap['stderr'] ?? ''));
-        if (str_contains($stderr, 'timed out')) {
-            return $finish(ORANGE_RESTORE_PE_PID_UNKNOWN, true);
-        }
-    } elseif (function_exists('exec')) {
-        $out = [];
-        $code = 1;
-        @exec('tasklist /FI "PID eq ' . (int) $pid . '" /NH 2>NUL', $out, $code);
-        $stdout = implode("\n", $out);
-    } else {
-        return $finish(ORANGE_RESTORE_PE_PID_INSPECTION_UNAVAILABLE, false);
-    }
-
-    if (((microtime(true) - $started) * 1000) > $budgetMs) {
-        return $finish(ORANGE_RESTORE_PE_PID_UNKNOWN, true);
-    }
-
-    $lower = strtolower($stdout);
-    if (!str_contains($lower, (string) $pid) || str_contains($lower, 'no tasks')) {
-        return $finish(ORANGE_RESTORE_PE_PID_NOT_ALIVE_PROVEN, true);
-    }
-
-    if ($nameRegex === '' && $needles === []) {
-        return $finish(ORANGE_RESTORE_PE_PID_ALIVE_MATCHING, true);
-    }
-
+    // One CIM query. Missing/inaccessible command lines are UNKNOWN, never absent.
+    $psQuote = static fn (string $value): string => "'" . str_replace("'", "''", $value) . "'";
+    $ps = '$ErrorActionPreference=\'Stop\'; $rx=' . $psQuote($nameRegex) . ';'
+        . '$need=@(' . implode(',', array_map($psQuote, $needles)) . ');'
+        . 'try { $p=Get-CimInstance Win32_Process -Filter "ProcessId=' . $pid . '" -OperationTimeoutSec 1 -ErrorAction Stop;'
+        . 'if ($null -eq $p) { Write-Output \'NONE\'; Write-Output \'DONE\'; exit 0 };'
+        . '$nm=[string]$p.Name; $cl=[string]$p.CommandLine;'
+        . 'if ([string]::IsNullOrWhiteSpace($nm) -or ($need.Count -gt 0 -and [string]::IsNullOrWhiteSpace($cl))) {'
+        . 'Write-Output \'UNKNOWN\'; Write-Output \'DONE\'; exit 0 };'
+        . '$match=($rx -eq \'\' -or $nm -match $rx); $cl=$cl.ToLowerInvariant();'
+        . 'foreach ($n in $need) { if (!$cl.Contains($n)) { $match=$false } };'
+        . 'if ($match) { Write-Output \'MATCH\' } else { Write-Output \'MISMATCH\' };'
+        . 'Write-Output \'DONE\'; exit 0 } catch { Write-Output \'INSPECT_FAIL\'; exit 2 }';
     $remainingMs = $budgetMs - (int) round((microtime(true) - $started) * 1000);
-    if ($remainingMs < 250) {
-        return $finish(ORANGE_RESTORE_PE_PID_UNKNOWN, true);
-    }
-
-    // Single-PID CIM identity (not unbounded process table scan / restore_lock tasklist).
-    $ps = 'try { $p = Get-CimInstance Win32_Process -Filter "ProcessId=' . (int) $pid
-        . '" -ErrorAction Stop; if ($null -eq $p) { Write-Output "NONE"; exit 0 }; '
-        . 'Write-Output ("NAME=" + [string]$p.Name); '
-        . 'Write-Output ("CL=" + [string]$p.CommandLine); exit 0 } '
-        . 'catch { Write-Output "FAIL"; exit 2 }';
-    $psFile = rtrim(sys_get_temp_dir(), '\\/') . DIRECTORY_SEPARATOR
-        . 'orange_pe_pid_' . bin2hex(random_bytes(4)) . '.ps1';
-    if (@file_put_contents($psFile, $ps) === false) {
-        return $finish(ORANGE_RESTORE_PE_PID_UNKNOWN, true);
-    }
-    $idOut = [];
-    $idCode = 1;
-    try {
-        if (function_exists('orange_backup_run_command_capture')) {
-            $timeoutSec = max(1, (int) floor($remainingMs / 1000));
-            $cap2 = orange_backup_run_command_capture(
-                ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $psFile],
-                $timeoutSec
-            );
-            $idOut = preg_split("/\r\n|\n|\r/", (string) ($cap2['stdout'] ?? '')) ?: [];
-            $idCode = (int) ($cap2['exit_code'] ?? 1);
-            if (str_contains(strtolower((string) ($cap2['stderr'] ?? '')), 'timed out')) {
-                return $finish(ORANGE_RESTORE_PE_PID_UNKNOWN, true);
-            }
-        } else {
-            @exec(
-                'powershell -NoProfile -ExecutionPolicy Bypass -File ' . escapeshellarg($psFile),
-                $idOut,
-                $idCode
-            );
-        }
-    } finally {
-        @unlink($psFile);
-    }
-
-    if (((microtime(true) - $started) * 1000) > $budgetMs) {
-        return $finish(ORANGE_RESTORE_PE_PID_UNKNOWN, true);
-    }
-    if ($idCode === 2 || in_array('FAIL', $idOut, true)) {
-        return $finish(ORANGE_RESTORE_PE_PID_UNKNOWN, true);
-    }
-    if (in_array('NONE', $idOut, true)) {
-        return $finish(ORANGE_RESTORE_PE_PID_NOT_ALIVE_PROVEN, true);
-    }
-
-    $procName = '';
-    $cmdline = '';
-    foreach ($idOut as $line) {
-        $t = trim((string) $line);
-        if (str_starts_with($t, 'NAME=')) {
-            $procName = substr($t, 5);
-        } elseif (str_starts_with($t, 'CL=')) {
-            $cmdline = substr($t, 3);
-        }
-    }
-
-    return $finish($identityFromCmdline($cmdline, $procName), true);
+    $capture = orange_restore_step7_process_probe_capture(
+        ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '& { ' . $ps . ' }'],
+        $remainingMs
+    );
+    $status = orange_restore_step7_pid_probe_result($capture);
+    return $finish($status, $status !== ORANGE_RESTORE_PE_PID_UNKNOWN);
 }
 
 /**
@@ -911,13 +1001,21 @@ function orange_restore_private_engine_liveness_class_from_pid_inspect(
  */
 function orange_restore_step7_process_inspection_available(): bool
 {
+    if (!empty($GLOBALS['orange_restore_diagnostic_forbid_process_spawn'])
+        || !empty($GLOBALS['orange_restore_step7_process_probe_unconfirmed'])) {
+        return false;
+    }
     if (isset($GLOBALS['orange_restore_step7_process_inspection_override'])) {
         return (bool) $GLOBALS['orange_restore_step7_process_inspection_override'];
     }
-    if (!function_exists('exec') && !function_exists('proc_open')) {
-        return false;
+    if (PHP_OS_FAMILY !== 'Windows') {
+        return is_dir('/proc');
     }
-
+    foreach (['proc_open', 'proc_get_status', 'proc_terminate', 'proc_close', 'hrtime'] as $fn) {
+        if (!function_exists($fn)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -928,11 +1026,15 @@ function orange_restore_step7_process_inspection_available(): bool
  */
 function orange_restore_step7_job_scoped_process_probe(string $workRoot, string $jobId): array
 {
+    $empty = ['inspection_available' => false, 'php_job_match' => false, 'db_job_match' => false];
+    if (!empty($GLOBALS['orange_restore_diagnostic_forbid_process_spawn'])
+        || !empty($GLOBALS['orange_restore_step7_process_probe_unconfirmed'])) {
+        return $empty;
+    }
     if (isset($GLOBALS['orange_restore_step7_job_scoped_process_probe_override'])
         && is_array($GLOBALS['orange_restore_step7_job_scoped_process_probe_override'])) {
         return $GLOBALS['orange_restore_step7_job_scoped_process_probe_override'];
     }
-    $empty = ['inspection_available' => false, 'php_job_match' => false, 'db_job_match' => false];
     if ($jobId === '' || !orange_restore_step7_process_inspection_available()) {
         return $empty;
     }
@@ -943,41 +1045,22 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
     $available = false;
 
     if (PHP_OS_FAMILY === 'Windows') {
-        // Emit only MATCH_PHP / MATCH_DB / NONE — never echo CommandLine.
-        $ps = '$needJob=\'' . str_replace('\'', '\'\'', $jobNeedle) . '\';'
-            . '$needDir=\'' . str_replace('\'', '\'\'', $dirNeedle) . '\';'
-            . '$c=@(); try { $c=@(Get-CimInstance Win32_Process -ErrorAction Stop '
-            . '| Where-Object { $_.Name -match \'^(php|mysqld|mariadbd)(\.exe)?$\' }) } catch { Write-Output \'INSPECT_FAIL\'; exit 2 }' . "\n"
-            . 'foreach($p in $c){ $cl=([string]$p.CommandLine).ToLowerInvariant(); '
-            . 'if($cl -notlike ("*"+$needJob+"*")){ continue } '
-            . 'if($cl -notlike ("*"+$needDir+"*") -and $cl -notlike \'*restore*shadow*\'){ continue } '
-            . 'if($p.Name -match \'^php\'){ Write-Output \'MATCH_PHP\' } '
-            . 'elseif($p.Name -match \'mysqld|mariadbd\'){ Write-Output \'MATCH_DB\' } }' . "\n"
-            . 'Write-Output \'DONE\'; exit 0';
-        $psFile = rtrim(sys_get_temp_dir(), '\\/') . DIRECTORY_SEPARATOR
-            . 'orange_s7_proc_' . bin2hex(random_bytes(4)) . '.ps1';
-        if (@file_put_contents($psFile, $ps) === false) {
-            return $empty;
-        }
-        $out = [];
-        $code = 1;
-        try {
-            @exec('powershell -NoProfile -ExecutionPolicy Bypass -File ' . escapeshellarg($psFile), $out, $code);
-        } finally {
-            @unlink($psFile);
-        }
-        if ($code === 2 || in_array('INSPECT_FAIL', $out, true)) {
-            return $empty;
-        }
-        $available = $code === 0 || in_array('DONE', $out, true);
-        foreach ($out as $line) {
-            $t = trim((string) $line);
-            if ($t === 'MATCH_PHP') {
-                $phpMatch = true;
-            } elseif ($t === 'MATCH_DB') {
-                $dbMatch = true;
-            }
-        }
+        // Only protocol tokens leave CIM; unreadable relevant command lines fail closed.
+        $psQuote = static fn (string $value): string => "'" . str_replace("'", "''", $value) . "'";
+        $ps = '$ErrorActionPreference=\'Stop\'; $needJob=' . $psQuote($jobNeedle) . ';'
+            . '$needDir=' . $psQuote($dirNeedle) . ';'
+            . '$filter="Name=\'php.exe\' OR Name=\'mysqld.exe\' OR Name=\'mariadbd.exe\'";'
+            . 'try { $c=@(Get-CimInstance Win32_Process -Filter $filter -OperationTimeoutSec 1 -ErrorAction Stop);'
+            . 'foreach($p in $c) { $cl=[string]$p.CommandLine;'
+            . 'if ([string]::IsNullOrWhiteSpace($cl)) { Write-Output \'INSPECT_FAIL\'; exit 2 };'
+            . '$cl=$cl.ToLowerInvariant(); if (!$cl.Contains($needJob)) { continue };'
+            . 'if (!$cl.Contains($needDir) -and $cl -notlike \'*restore*shadow*\') { continue };'
+            . 'if ($p.Name -match \'^php\') { Write-Output \'MATCH_PHP\' }'
+            . 'else { Write-Output \'MATCH_DB\' } };'
+            . 'Write-Output \'DONE\'; exit 0 } catch { Write-Output \'INSPECT_FAIL\'; exit 2 }';
+        return orange_restore_step7_process_probe_result(orange_restore_step7_process_probe_capture(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '& { ' . $ps . ' }']
+        ));
     } else {
         $available = is_dir('/proc');
         if ($available) {
@@ -1017,6 +1100,12 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
  */
 function orange_restore_private_engine_attempt_context(string $workRoot, string $jobId): array
 {
+    // The diagnostic flag must reach nested public_readiness/preflight calls too.
+    // The mutation path never inherits this context: it rechecks actual processes.
+    if (!empty($GLOBALS['orange_restore_diagnostic_forbid_process_spawn'])
+        && function_exists('orange_restore_center_diagnostic_attempt_context_readonly')) {
+        return orange_restore_center_diagnostic_attempt_context_readonly($workRoot, $jobId);
+    }
     $job = [];
     if (function_exists('orange_restore_fw_read')) {
         try {
@@ -1062,20 +1151,8 @@ function orange_restore_private_engine_attempt_context(string $workRoot, string 
                 );
                 if ($phpClass === ORANGE_RESTORE_STEP7_PROC_MATCHED_ACTIVE) {
                     $claimBlocks = function_exists('orange_restore_center_claim_blocks_schedule')
-                        ? orange_restore_center_claim_blocks_schedule($claim, $job, 'shadow_db')
+                        ? orange_restore_center_claim_blocks_schedule($claim, $job, 'shadow_db', true)
                         : true;
-                } elseif ($phpClass === ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE
-                    && function_exists('orange_restore_center_process_alive')
-                    && empty($GLOBALS['orange_restore_diagnostic_forbid_process_spawn'])) {
-                    // Fallback only when bounded inspect unavailable and diagnostics do not forbid spawn.
-                    if (orange_restore_center_process_alive($pid)) {
-                        $phpClass = ORANGE_RESTORE_STEP7_PROC_MATCHED_ACTIVE;
-                        $claimBlocks = function_exists('orange_restore_center_claim_blocks_schedule')
-                            ? orange_restore_center_claim_blocks_schedule($claim, $job, 'shadow_db')
-                            : true;
-                    } else {
-                        $phpClass = ORANGE_RESTORE_STEP7_PROC_MATCHED_TERMINAL_OR_DEAD;
-                    }
                 }
             }
         }
