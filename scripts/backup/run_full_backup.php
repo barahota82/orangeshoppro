@@ -33,7 +33,26 @@ function orange_backup_parse_full_cli_options(array $argv): array
         'pin_baseline' => false,
         'round_id' => '',
         'created_by' => 'run_full_backup_cli',
+        'caller_contract' => '',
+        'require_backend' => '',
+        'pin_reason' => '',
     ];
+    $envJson = getenv('ORANGE_BACKUP_RUN_OPTIONS');
+    if (is_string($envJson) && $envJson !== '') {
+        try {
+            $fromEnv = json_decode($envJson, true, 64, JSON_THROW_ON_ERROR);
+            if (is_array($fromEnv)) {
+                foreach ($fromEnv as $key => $value) {
+                    if (array_key_exists($key, $opts) || in_array($key, ['caller_contract', 'require_backend', 'pin_reason'], true)) {
+                        $opts[$key] = $value;
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Invalid ORANGE_BACKUP_RUN_OPTIONS: ' . $e->getMessage() . PHP_EOL);
+            exit(2);
+        }
+    }
     foreach (array_slice($argv, 1) as $arg) {
         if ($arg === '--skip-retention') {
             $opts['skip_retention'] = true;

@@ -5,12 +5,12 @@ declare(strict_types=1);
 /**
  * Restore Center orchestration: schedule an approved internal worker (detached).
  * HTTP returns immediately — does not wait for the worker.
- * Server-side stage/status fence + atomic claim (orchestrator layer only).
- * Operator must never receive CLI/Plesk/Terminal handoff.
+ * OR-REVIEW-043: consume the same once-parsed request for path gate + execution.
  */
 
 require_once __DIR__ . '/../_bootstrap.php';
 require_once dirname(__DIR__, 4) . '/includes/backup/restore/restore_center_orchestrator.php';
+require_once dirname(__DIR__, 4) . '/includes/backup/restore/restore_path_schema_guard.php';
 
 restore_admin_api_require_post();
 
@@ -19,23 +19,26 @@ try {
     $pdo = restore_admin_api_pdo();
     orange_restore_admin_require_view($admin, $pdo);
 
-    $data = restore_admin_api_json_body();
+    // Same verified parse used by prep/shadow path selection (JSON depth 512 or POST).
+    $parsed = orange_restore_path_run_worker_parse_request_once();
+    $data = $parsed['data'];
     restore_admin_api_require_csrf($data);
 
-    $jobId = trim((string) ($data['job_id'] ?? $data['id'] ?? ''));
-    $worker = trim((string) ($data['worker'] ?? $data['worker_key'] ?? ''));
-    if ($jobId === '' || $worker === '') {
+    $jobId = trim((string) $parsed['job_id']);
+    $verifiedWorker = orange_restore_path_verified_catalog_worker((string) $parsed['worker']);
+    if ($jobId === '' || $verifiedWorker === null) {
         json_response([
             'success' => false,
             'code' => 'invalid_worker_request',
-            'message' => 'job_id and worker are required.',
+            'message' => 'job_id and a catalog worker are required.',
             'scheduled' => false,
             'diagnostics' => [
                 'code' => 'invalid_worker_request',
-                'reason_ar' => 'معرّف المهمة أو اسم العامل مفقود.',
+                'reason_ar' => 'معرّف المهمة أو اسم العامل غير مطابق لكتالوج التنفيذ.',
             ],
         ], 422);
     }
+    $worker = $verifiedWorker;
 
     $projectRoot = restore_admin_api_project_root();
     $ctx = orange_restore_admin_context($projectRoot);

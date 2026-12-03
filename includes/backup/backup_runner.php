@@ -716,6 +716,28 @@ function orange_backup_run_full(string $projectRoot, ?string $backupRootOverride
     orange_restore_maint_enforcement_library_mutation_guard('conflicting_backup_job');
 
     require_once __DIR__ . DIRECTORY_SEPARATOR . 'backup_schema_contract.php';
+    require_once __DIR__ . DIRECTORY_SEPARATOR . 'backup_pre_restore_anchor_contract.php';
+
+    if (orange_backup_invocation_is_pre_restore_journey($options)) {
+        try {
+            // Refuse before cleanup/export. Empty options are refused only on this journey.
+            orange_backup_enforce_pre_restore_boundary($options, false);
+        } catch (Throwable $e) {
+            return [
+                'ok' => false,
+                'exit_code' => 2,
+                'backend' => null,
+                'message' => $e->getMessage(),
+                'snapshot' => null,
+                'log_file' => '',
+                'pin' => null,
+                'failure_stage' => 'pre_restore_anchor_options',
+                'protection_status' => 'not_started',
+                'package_created' => false,
+                'baseline_state' => 'NOT_CREATED',
+            ];
+        }
+    }
 
     $skipRetention = !empty($options['skip_retention']);
     $skipStaleCleanup = !empty($options['skip_stale_workspace_cleanup']);
@@ -817,6 +839,46 @@ function orange_backup_run_full(string $projectRoot, ?string $backupRootOverride
                 'log_file' => $logFile,
                 'pin' => null,
                 'failure_stage' => 'backend_not_supported_for_baseline',
+                'protection_status' => 'not_started',
+                'package_created' => false,
+                'baseline_state' => 'NOT_CREATED',
+            ];
+        }
+
+        $requiredBackend = trim((string) ($options['require_backend'] ?? ''));
+        if ($requiredBackend !== '' && (string) $backend !== $requiredBackend) {
+            $msg = 'Pre-restore anchor refused for backend=' . (string) $backend
+                . ' (required ' . $requiredBackend . '). No cleanup/export performed.';
+            orange_backup_runner_log($logFile, $msg, 'ERROR');
+
+            return [
+                'ok' => false,
+                'exit_code' => 3,
+                'backend' => (string) $backend,
+                'message' => $msg,
+                'snapshot' => null,
+                'log_file' => $logFile,
+                'pin' => null,
+                'failure_stage' => 'pre_restore_backend_refused',
+                'protection_status' => 'not_started',
+                'package_created' => false,
+                'baseline_state' => 'NOT_CREATED',
+            ];
+        }
+
+        if (($options['caller_contract'] ?? '') === 'pre_restore_anchor' && (string) $backend === 'powershell') {
+            $msg = 'Pre-restore anchor forbids PowerShell/mysqldump fallback backend.';
+            orange_backup_runner_log($logFile, $msg, 'ERROR');
+
+            return [
+                'ok' => false,
+                'exit_code' => 3,
+                'backend' => (string) $backend,
+                'message' => $msg,
+                'snapshot' => null,
+                'log_file' => $logFile,
+                'pin' => null,
+                'failure_stage' => 'pre_restore_backend_refused',
                 'protection_status' => 'not_started',
                 'package_created' => false,
                 'baseline_state' => 'NOT_CREATED',

@@ -7,6 +7,9 @@ declare(strict_types=1);
  * Loads the catalog revision constant only — does not call ensure_schema or touch the DB.
  */
 
+/** OR-CURSOR-024: admin/CLI must pass pre-restore anchor options to run_full_backup. */
+const ORANGE_BACKUP_RUN_OPTIONS_CONTRACT_VERSION = 1;
+
 if (!defined('ORANGE_CATALOG_SCHEMA_PHP_REVISION')) {
     require_once dirname(__DIR__) . DIRECTORY_SEPARATOR . 'catalog_schema.php';
 }

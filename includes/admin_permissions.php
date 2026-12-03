@@ -968,6 +968,16 @@ function orange_admin_enforce_api(array $admin, PDO $pdo): void
 
         return;
     }
+    if (str_contains($path, '/admin/api/restore/')) {
+        if (!orange_admin_may_restore_center_view($admin, $pdo)) {
+            json_response([
+                'success' => false,
+                'message' => 'Operator lacks restore center view permission.',
+            ], 422);
+        }
+
+        return;
+    }
     $resource = orange_admin_api_page_from_script();
     $action = orange_admin_api_action_from_request();
     if ($resource !== null) {

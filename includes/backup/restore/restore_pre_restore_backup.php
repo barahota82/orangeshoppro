@@ -32,6 +32,7 @@ require_once __DIR__ . '/../backup_runner.php';
 require_once __DIR__ . '/../backup_full.php';
 require_once __DIR__ . '/../backup_retention.php';
 require_once __DIR__ . '/../backup_admin.php';
+require_once __DIR__ . '/../backup_pre_restore_anchor_contract.php';
 require_once __DIR__ . '/../recovery_validation.php';
 
 const ORANGE_RESTORE_PRE_BACKUP_RECORD_VERSION = '3B.3B3-v1';
@@ -631,10 +632,36 @@ function orange_restore_pre_backup_invoke_engine(string $projectRoot, ?string $b
     // Fixtures must use engine override — never open a parallel dump path.
     unset($backupRootOverride);
 
-    $options = [];
+    try {
+        orange_backup_assert_pre_restore_anchor_web_capabilities();
+    } catch (Throwable $e) {
+        return [
+            'ok' => false,
+            'snapshot' => null,
+            'backend' => null,
+            'message' => $e->getMessage(),
+            'exit_code' => 2,
+            'code' => 'pre_restore_stack_incompatible',
+        ];
+    }
+
+    $options = orange_backup_build_pre_restore_anchor_run_options();
     if (isset($GLOBALS['orange_backup_admin_run_full_for_api_options'])
         && is_array($GLOBALS['orange_backup_admin_run_full_for_api_options'])) {
-        $options = $GLOBALS['orange_backup_admin_run_full_for_api_options'];
+        $options = array_merge($options, $GLOBALS['orange_backup_admin_run_full_for_api_options']);
+    }
+
+    try {
+        orange_backup_assert_pre_restore_anchor_options($options);
+    } catch (Throwable $e) {
+        return [
+            'ok' => false,
+            'snapshot' => null,
+            'backend' => null,
+            'message' => $e->getMessage(),
+            'exit_code' => 2,
+            'code' => 'pre_restore_options_incomplete',
+        ];
     }
 
     $raw = orange_backup_admin_run_full_for_api($projectRoot, $options);
@@ -844,17 +871,40 @@ function orange_restore_pre_backup_execute(
         orange_restore_pre_backup_heartbeat($workRoot, $jobId);
 
         $engine = orange_restore_pre_backup_invoke_engine($projectRoot, $backupRoot);
-        if (!$engine['ok'] || $engine['snapshot'] === null || $engine['snapshot'] === '') {
-            throw new RuntimeException('backup_engine_failed');
+
+        // F6: if engine produced a snapshot id even when ok=false (e.g. verify later fails),
+        // persist the exact id + safe failure fields before refusing readiness.
+        $rawSnap = trim((string) ($engine['snapshot'] ?? ''));
+        $rollbackPackageId = '';
+        if ($rawSnap !== '') {
+            $rollbackPackageId = basename(str_replace('\\', '/', $rawSnap));
+            if (preg_match('/^\d{4}-\d{2}-\d{2}_\d{6}$/', $rollbackPackageId)) {
+                $partial['rollback_package_id'] = $rollbackPackageId;
+                $partial['backend'] = (string) ($engine['backend'] ?? 'php_pdo');
+                $partial['backup_engine_version'] = ORANGE_RESTORE_PRE_BACKUP_ENGINE_VERSION;
+                $partial['ready'] = false;
+                if (empty($engine['ok'])) {
+                    $partial['engine_ok'] = false;
+                    $partial['failure_stage'] = (string) ($engine['failure_stage'] ?? 'backup_engine_failed');
+                    $partial['failure_code'] = 'backup_engine_failed';
+                    $partial['failure_message_safe'] = 'backup_engine_failed';
+                }
+                if (isset($partial['attempts']) && is_array($partial['attempts']) && $partial['attempts'] !== []) {
+                    $idx = count($partial['attempts']) - 1;
+                    if (is_array($partial['attempts'][$idx])) {
+                        $partial['attempts'][$idx]['rollback_package_id'] = $rollbackPackageId;
+                        $partial['attempts'][$idx]['ready'] = false;
+                        if (empty($engine['ok'])) {
+                            $partial['attempts'][$idx]['failure_code'] = 'backup_engine_failed';
+                        }
+                    }
+                }
+                orange_restore_pre_backup_write_record($workRoot, $jobId, $partial);
+            }
         }
 
-        $rollbackPackageId = basename(str_replace('\\', '/', (string) $engine['snapshot']));
-        // Engine may return absolute path or bare name.
-        if (str_contains((string) $engine['snapshot'], DIRECTORY_SEPARATOR)
-            || str_contains((string) $engine['snapshot'], '/')) {
-            $rollbackPackageId = basename(str_replace('\\', '/', (string) $engine['snapshot']));
-        } else {
-            $rollbackPackageId = (string) $engine['snapshot'];
+        if (!$engine['ok'] || $rollbackPackageId === '') {
+            throw new RuntimeException('backup_engine_failed');
         }
         if (!preg_match('/^\d{4}-\d{2}-\d{2}_\d{6}$/', $rollbackPackageId)) {
             throw new RuntimeException('backup_package_id_invalid');
@@ -887,10 +937,26 @@ function orange_restore_pre_backup_execute(
 
         $verify = orange_restore_pre_backup_invoke_verify($packagePath);
         if (!($verify['ok'] ?? false)) {
+            $partial['ready'] = false;
+            $partial['rollback_package_id'] = $rollbackPackageId;
+            $partial['verify_result'] = 'FAIL';
+            $partial['failure_stage'] = 'verify';
+            $partial['failure_code'] = 'verify_failed';
+            $partial['failure_message_safe'] = 'verify_failed';
+            if (isset($partial['attempts']) && is_array($partial['attempts']) && $partial['attempts'] !== []) {
+                $idx = count($partial['attempts']) - 1;
+                if (is_array($partial['attempts'][$idx])) {
+                    $partial['attempts'][$idx]['rollback_package_id'] = $rollbackPackageId;
+                    $partial['attempts'][$idx]['ready'] = false;
+                    $partial['attempts'][$idx]['failure_code'] = 'verify_failed';
+                }
+            }
+            orange_restore_pre_backup_write_record($workRoot, $jobId, $partial);
             orange_restore_fw_audit_append($workRoot, $jobId, [
                 'event' => 'pre_restore_backup_verification_failed',
                 'result' => 'fail',
                 'stage' => 'verify',
+                'rollback_package_id' => $rollbackPackageId,
             ]);
             throw new RuntimeException('verify_failed');
         }
@@ -1125,4 +1191,13 @@ function orange_restore_pre_backup_execute(
         // Always release Step-6 lock — including abrupt failures after acquire.
         orange_restore_pre_backup_release_lock($workRoot, $jobId);
     }
+}
+
+/**
+ * Service-boundary probe used by the old-adapter composition:
+ * a call that originates in this file with options=[] must refuse before spawn.
+ */
+function orange_restore_pre_backup_reject_incomplete_service_options(array $options): void
+{
+    orange_backup_enforce_pre_restore_boundary($options, false);
 }

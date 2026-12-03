@@ -5,6 +5,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/catalog_schema.php';
 require_once __DIR__ . '/countries.php';
 require_once __DIR__ . '/admin_time.php';
+require_once __DIR__ . '/backup/restore/restore_path_schema_guard.php';
 
 /**
  * PDO لصفحات الأدمن: يعيد اتصال index.php دون إعادة ترحيل المخطط.
@@ -16,6 +17,16 @@ function orange_admin_page_pdo(): PDO
     }
 
     $pdo = db();
+    if (orange_admin_restore_path_is_active()) {
+        // Never auto-migrate on restore path; caller must have asserted readiness already.
+        $check = orange_restore_path_assert_schema_ready($pdo);
+        if (!$check['ok']) {
+            throw new RuntimeException((string) $check['message']);
+        }
+
+        return $pdo;
+    }
+
     orange_catalog_ensure_schema($pdo);
     if (function_exists('orange_catalog_ensure_country_id_columns_once')) {
         orange_catalog_ensure_country_id_columns_once($pdo);

@@ -3,7 +3,6 @@ require_once __DIR__ . '/../config.php';
 orange_send_html_no_cache_headers();
 require_once __DIR__ . '/../includes/catalog_schema.php';
 require_once __DIR__ . '/../includes/admin_permissions.php';
-$admin = require_admin_page();
 $page = $_GET['page'] ?? 'dashboard';
 
 $allowed = [
@@ -112,15 +111,63 @@ $allowed = [
 if (!in_array($page, $allowed, true)) {
     $page = 'dashboard';
 }
+if ($page === 'restore_center') {
+    require_once __DIR__ . '/../includes/backup/restore/restore_path_schema_guard.php';
+    // Old config accepts the extra argument and clears the country lock before any later refusal.
+    if (!orange_admin_restore_page_config_compatible()) {
+        if (function_exists('orange_restore_path_render_schema_blocked_page')) {
+            orange_restore_path_render_schema_blocked_page(
+                'صفحة الاستعادة غير متوافقة مع نسخة الإعداد الحالية. لم تُغيَّر مزامنة قفل الدولة.'
+            );
+        } else {
+            if (!headers_sent()) {
+                header('Content-Type: text/html; charset=UTF-8');
+                http_response_code(503);
+            }
+            echo '<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8"><title>غير متوافق</title></head><body><p>صفحة الاستعادة غير متوافقة مع نسخة الإعداد الحالية.</p></body></html>';
+        }
+        exit;
+    }
+}
+$admin = require_admin_page($page);
 
 $pdo = db();
 $GLOBALS['orangeAdminPdo'] = $pdo;
+require_once __DIR__ . '/../includes/backup/restore/restore_path_schema_guard.php';
+
+$orangeRestoreCenterPage = orange_admin_is_restore_center_page($page);
+$orangeRestorePathSchemaBlocked = !empty($GLOBALS['orange_admin_restore_path_schema_blocked']);
+$orangeRestorePathSchemaMessage = (string) ($GLOBALS['orange_admin_restore_path_schema_message'] ?? '');
+
+if ($orangeRestoreCenterPage && !$orangeRestorePathSchemaBlocked) {
+    $GLOBALS['orange_admin_restore_path_active'] = true;
+    $schemaCheck = orange_restore_path_assert_schema_ready($pdo);
+    if (!$schemaCheck['ok']) {
+        $orangeRestorePathSchemaBlocked = true;
+        $orangeRestorePathSchemaMessage = (string) $schemaCheck['message'];
+        $GLOBALS['orange_admin_restore_path_schema_blocked'] = true;
+        $GLOBALS['orange_admin_restore_path_schema_message'] = $orangeRestorePathSchemaMessage;
+    }
+} elseif (!$orangeRestoreCenterPage) {
+    orange_catalog_ensure_schema($pdo);
+    orange_catalog_ensure_country_id_columns_once($pdo);
+}
+
+if ($orangeRestorePathSchemaBlocked) {
+    // No country-sync, no normal header (incomplete tables), no lock clear, no DDL.
+    orange_restore_path_render_schema_blocked_page(
+        $orangeRestorePathSchemaMessage !== ''
+            ? $orangeRestorePathSchemaMessage
+            : 'مركز الاستعادة غير جاهز: المخطط ناقص.'
+    );
+    exit;
+}
+
 require_once __DIR__ . '/../includes/countries.php';
+
 if (function_exists('orange_table_exists') && orange_table_exists($pdo, 'countries')) {
     orange_admin_bootstrap_country_context($pdo);
 }
-orange_catalog_ensure_schema($pdo);
-orange_catalog_ensure_country_id_columns_once($pdo);
 orange_admin_bootstrap_country_context($pdo);
 orange_admin_require_page($admin, $pdo, $page);
 

@@ -3527,7 +3527,16 @@ function admin_logout(): void {
     }
 }
 
-function require_admin_page(): array {
+/**
+ * New config marker. Restore bootstrap must see this BEFORE calling require_admin_api().
+ * An older config.php does not define it, so the new bootstrap can refuse without ensure.
+ */
+function orange_config_restore_readiness_precedes_ensure(): bool
+{
+    return true;
+}
+
+function require_admin_page(?string $resolvedPage = null): array {
     if (!current_admin()) {
         require_once __DIR__ . '/includes/upload_paths.php';
         header('Location: ' . storefront_public_path('/admin/login.php'));
@@ -3544,6 +3553,26 @@ function require_admin_page(): array {
         exit;
     }
     require_once __DIR__ . '/includes/admin_permissions.php';
+    require_once __DIR__ . '/includes/catalog_schema.php';
+    require_once __DIR__ . '/includes/backup/restore/restore_path_schema_guard.php';
+
+    // F1: only the real admin index entry, and only its already-resolved page.
+    // GET page=restore_center on download/preview/print-card must not skip sync or maintenance.
+    if (orange_admin_restore_center_entry_selected($resolvedPage)) {
+        $GLOBALS['orange_admin_restore_path_active'] = true;
+        $schemaCheck = orange_restore_path_assert_schema_ready($pdo);
+        if (!$schemaCheck['ok']) {
+            $GLOBALS['orange_admin_restore_path_schema_blocked'] = true;
+            $GLOBALS['orange_admin_restore_path_schema_message'] = (string) $schemaCheck['message'];
+            $GLOBALS['orange_admin_restore_path_schema_missing'] = $schemaCheck['missing'];
+            $GLOBALS['orange_admin_active_record'] = $admin;
+            $GLOBALS['orangeAdminPdo'] = $pdo;
+            // Auth OK; do not sync lock / do not expand permissions / no DDL.
+
+            return $admin;
+        }
+    }
+
     orange_admin_sync_session_country_lock($admin);
     $GLOBALS['orange_admin_active_record'] = $admin;
 
@@ -3567,14 +3596,35 @@ function require_admin_api(): void {
     }
     require_once __DIR__ . '/includes/catalog_schema.php';
     require_once __DIR__ . '/includes/admin_permissions.php';
+    require_once __DIR__ . '/includes/backup/restore/restore_path_schema_guard.php';
+
+    // Prep/shadow allowlist only — readiness BEFORE country-lock sync / ensure.
+    $restorePrepShadowPath = orange_admin_is_restore_prep_shadow_api_request();
+    if ($restorePrepShadowPath) {
+        $GLOBALS['orange_admin_restore_path_active'] = true;
+        $schemaCheck = orange_restore_path_assert_schema_ready($pdo);
+        if (!$schemaCheck['ok']) {
+            // Fail closed before country-sync / permission fallback / lock clear.
+            json_response([
+                'success' => false,
+                'code' => (string) $schemaCheck['code'],
+                'message' => (string) $schemaCheck['message'],
+                'missing' => $schemaCheck['missing'],
+            ], 503);
+        }
+    }
+
     orange_admin_sync_session_country_lock($admin);
     $GLOBALS['orange_admin_active_record'] = $admin;
+    $GLOBALS['orangeAdminPdo'] = $pdo;
     require_once __DIR__ . '/includes/countries.php';
+    if (!$restorePrepShadowPath) {
+        orange_catalog_ensure_schema($pdo);
+        orange_catalog_ensure_country_id_columns_once($pdo);
+    }
     if (function_exists('orange_table_exists') && orange_table_exists($pdo, 'countries')) {
         orange_admin_bootstrap_country_context($pdo);
     }
-    orange_catalog_ensure_schema($pdo);
-    orange_catalog_ensure_country_id_columns_once($pdo);
     orange_admin_bootstrap_country_context($pdo);
 
     // P0-1 / 3B.4H: enforce restore maintenance on admin API mutations (restore APIs allowlisted).

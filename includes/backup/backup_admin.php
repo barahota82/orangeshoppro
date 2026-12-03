@@ -11,6 +11,7 @@ require_once __DIR__ . '/backup_validate.php';
 require_once __DIR__ . '/recovery_validation.php';
 require_once __DIR__ . '/country_batch_export.php';
 require_once dirname(__DIR__) . DIRECTORY_SEPARATOR . 'admin_permissions.php';
+require_once __DIR__ . '/backup_pre_restore_anchor_contract.php';
 
 const ORANGE_BACKUP_ADMIN_PACKAGE_ID_PATTERN = '/^\d{4}-\d{2}-\d{2}_\d{6}$/';
 const ORANGE_BACKUP_ADMIN_COUNTRY_CODE_PATTERN = '/^[A-Za-z]{2}$/';
@@ -1540,6 +1541,29 @@ function orange_backup_admin_self_test_enabled(): bool
     return defined('ORANGE_BACKUP_ADMIN_SELF_TEST') && ORANGE_BACKUP_ADMIN_SELF_TEST;
 }
 
+function orange_backup_admin_run_full_for_api_passes_cli_options(): bool
+{
+    return defined('ORANGE_BACKUP_RUN_OPTIONS_CONTRACT_VERSION')
+        && (int) ORANGE_BACKUP_RUN_OPTIONS_CONTRACT_VERSION >= 1;
+}
+
+/**
+ * @param array<string, mixed> $options
+ * @return list<string>
+ */
+function orange_backup_admin_run_full_cli_argv_from_options(array $options): array
+{
+    $argv = [];
+    if (!empty($options['skip_retention'])) {
+        $argv[] = '--skip-retention';
+    }
+    if (!empty($options['skip_stale_workspace_cleanup'])) {
+        $argv[] = '--skip-stale-workspace-cleanup';
+    }
+
+    return $argv;
+}
+
 function orange_backup_admin_discard_captured_stdout(string $captured): void
 {
     if ($captured === '') {
@@ -1565,6 +1589,10 @@ function orange_backup_admin_run_full_for_api(string $projectRoot, array $option
 {
     $startedAt = gmdate('c');
 
+    // Pre-restore journey, including an older adapter that passes options=[].
+    // Manual/scheduled callers are unchanged. This runs before spawn/cleanup.
+    orange_backup_enforce_pre_restore_boundary($options, true);
+
     if (orange_backup_admin_self_test_enabled()
         && isset($options['run_full_override'])
         && is_callable($options['run_full_override'])) {
@@ -1587,10 +1615,35 @@ function orange_backup_admin_run_full_for_api(string $projectRoot, array $option
     }
 
     [$phpBinary, $script] = orange_backup_admin_run_full_cli_command($projectRoot);
-    $capture = orange_backup_run_command_capture(
+    $cliCommand = array_merge(
         [$phpBinary, $script],
-        ORANGE_BACKUP_ADMIN_RUN_FULL_CLI_TIMEOUT_SECONDS
+        orange_backup_admin_run_full_cli_argv_from_options($options)
     );
+
+    $envRestored = false;
+    $previousEnv = getenv(ORANGE_BACKUP_RUN_OPTIONS_ENV);
+    if ($options !== []) {
+        if (!orange_backup_admin_run_full_for_api_passes_cli_options()) {
+            throw new RuntimeException('backup_run_options_contract_missing');
+        }
+        putenv(ORANGE_BACKUP_RUN_OPTIONS_ENV . '=' . orange_backup_encode_run_options_for_cli_env($options));
+        $envRestored = true;
+    }
+
+    try {
+        $capture = orange_backup_run_command_capture(
+            $cliCommand,
+            ORANGE_BACKUP_ADMIN_RUN_FULL_CLI_TIMEOUT_SECONDS
+        );
+    } finally {
+        if ($envRestored) {
+            if ($previousEnv === false) {
+                putenv(ORANGE_BACKUP_RUN_OPTIONS_ENV);
+            } else {
+                putenv(ORANGE_BACKUP_RUN_OPTIONS_ENV . '=' . $previousEnv);
+            }
+        }
+    }
     $parsed = orange_backup_admin_parse_run_full_cli_stdout(
         (string) ($capture['stdout'] ?? ''),
         (int) ($capture['exit_code'] ?? 1),
@@ -1618,7 +1671,7 @@ function orange_backup_admin_run_full(string $projectRoot, array $options = []):
         /** @var array<string, mixed> $result */
         $result = ($options['run_full_override'])($projectRoot);
     } else {
-        $result = orange_backup_run_full($projectRoot);
+        $result = orange_backup_run_full($projectRoot, null, $options);
     }
     $finishedAt = gmdate('c');
 
