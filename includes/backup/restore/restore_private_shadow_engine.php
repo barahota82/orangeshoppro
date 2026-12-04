@@ -847,6 +847,32 @@ function orange_restore_step7_process_probe_failure(array $capture): array
     $safe['exit_code'] = is_int($capture['exit_code'] ?? null) ? $capture['exit_code'] : null;
     $safe['elapsed_ms'] = is_int($capture['elapsed_ms'] ?? null) && $capture['elapsed_ms'] >= 0
         ? $capture['elapsed_ms'] : null;
+    // Only the exact owned protocol can refine exit 2; stderr/junk stays generic.
+    if ($category === 'exit_nonzero' && ($capture['exit_code'] ?? null) === 2
+        && trim((string) ($capture['stderr'] ?? '')) === '') {
+        $lines = preg_split('/\r\n|\n|\r/', rtrim((string) ($capture['stdout'] ?? ''), "\r\n"));
+        $token = is_array($lines) ? array_pop($lines) : null;
+        if (is_array($lines) && array_diff($lines, ['MATCH_PHP', 'MATCH_DB']) === []) {
+            if ($token === 'INSPECT_FAIL_COMMAND_LINE') {
+                $safe += ['probe_reason' => 'command_line_unavailable', 'hresult' => null, 'native_error_code' => null];
+            } elseif (is_string($token) && preg_match(
+                '/\AINSPECT_FAIL_(QUERY|LOOP)\|HRESULT=(NULL|-?(?:0|[1-9][0-9]{0,9}))\|NATIVE=(NULL|-?(?:0|[1-9][0-9]{0,9}))\z/',
+                $token, $parts
+            ) === 1) {
+                $codes = [];
+                foreach (['hresult' => $parts[2], 'native_error_code' => $parts[3]] as $key => $value) {
+                    if ($value !== 'NULL' && ((int) $value < -2147483648 || (int) $value > 4294967295)) {
+                        $codes = [];
+                        break;
+                    }
+                    $codes[$key] = $value === 'NULL' ? null : (int) $value;
+                }
+                if (count($codes) === 2) {
+                    $safe += ['probe_reason' => $parts[1] === 'QUERY' ? 'cim_query_exception' : 'process_scan_exception'] + $codes;
+                }
+            }
+        }
+    }
     return $safe;
 }
 
@@ -1089,14 +1115,22 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
         $ps = '$ErrorActionPreference=\'Stop\'; $needJob=' . $psQuote($jobNeedle) . ';'
             . '$needDir=' . $psQuote($dirNeedle) . ';'
             . '$filter="Name=\'php.exe\' OR Name=\'mysqld.exe\' OR Name=\'mariadbd.exe\'";'
-            . 'try { $c=@(Get-CimInstance Win32_Process -Filter $filter -OperationTimeoutSec 1 -ErrorAction Stop);'
+            . '$probeStage=\'QUERY\';'
+            . 'try { $c=@(Get-CimInstance Win32_Process -Filter $filter -OperationTimeoutSec 1 -ErrorAction Stop); $probeStage=\'LOOP\';'
             . 'foreach($p in $c) { $cl=[string]$p.CommandLine;'
-            . 'if ([string]::IsNullOrWhiteSpace($cl)) { Write-Output \'INSPECT_FAIL\'; exit 2 };'
+            . 'if ([string]::IsNullOrWhiteSpace($cl)) { Write-Output \'INSPECT_FAIL_COMMAND_LINE\'; exit 2 };'
             . '$cl=$cl.ToLowerInvariant(); if (!$cl.Contains($needJob)) { continue };'
             . 'if (!$cl.Contains($needDir) -and $cl -notlike \'*restore*shadow*\') { continue };'
             . 'if ($p.Name -match \'^php\') { Write-Output \'MATCH_PHP\' }'
             . 'else { Write-Output \'MATCH_DB\' } };'
-            . 'Write-Output \'DONE\'; exit 0 } catch { Write-Output \'INSPECT_FAIL\'; exit 2 }';
+            . 'Write-Output \'DONE\'; exit 0 } catch {'
+            . '$ex=$_.Exception; $hr=\'NULL\'; $native=\'NULL\';'
+            . 'try { if ($null -ne $ex.HResult) { $n=[long]$ex.HResult;'
+            . 'if ($n -ge -2147483648 -and $n -le 4294967295) { $hr=[string]$n } } } catch {};'
+            . 'try { if ($null -ne $ex.NativeErrorCode) { $n=[long]$ex.NativeErrorCode;'
+            . 'if ($n -ge -2147483648 -and $n -le 4294967295) { $native=[string]$n } } } catch {};'
+            . '$failureToken=if ($probeStage -eq \'QUERY\') { \'INSPECT_FAIL_QUERY\' } else { \'INSPECT_FAIL_LOOP\' };'
+            . 'Write-Output ($failureToken+\'|HRESULT=\'+$hr+\'|NATIVE=\'+$native); exit 2 }';
         return orange_restore_step7_process_probe_result(orange_restore_step7_process_probe_capture(
             ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '& { ' . $ps . ' }']
         ));

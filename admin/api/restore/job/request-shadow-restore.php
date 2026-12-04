@@ -102,6 +102,11 @@ try {
             $safe .= ' [probe=' . $probeFailure['category']
                 . '; elapsed_ms=' . ($probeFailure['elapsed_ms'] ?? 'unknown')
                 . '; exit=' . ($probeFailure['exit_code'] ?? 'unknown') . ']';
+            if (isset($probeFailure['probe_reason'])) {
+                $safe .= ' [reason=' . $probeFailure['probe_reason']
+                    . '; hresult=' . ($probeFailure['hresult'] ?? 'unknown')
+                    . '; native=' . ($probeFailure['native_error_code'] ?? 'unknown') . ']';
+            }
         }
         $response = [
             'success' => false,

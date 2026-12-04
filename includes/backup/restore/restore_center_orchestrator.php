@@ -2358,6 +2358,17 @@ final class OrangeRestoreStep7ProcessInspectionException extends RuntimeExceptio
         $safe['exit_code'] = is_int($failure['exit_code'] ?? null) ? $failure['exit_code'] : null;
         $safe['elapsed_ms'] = is_int($failure['elapsed_ms'] ?? null) && $failure['elapsed_ms'] >= 0
             ? $failure['elapsed_ms'] : null;
+        if ($safe['category'] === 'exit_nonzero' && $safe['exit_code'] === 2
+            && $safe['started'] === true && $safe['stop_confirmed'] === true
+            && $safe['timed_out'] === false && $safe['output_truncated'] === false
+            && in_array($failure['probe_reason'] ?? null,
+                ['command_line_unavailable', 'cim_query_exception', 'process_scan_exception'], true)) {
+            $safe['probe_reason'] = $failure['probe_reason'];
+            foreach (['hresult', 'native_error_code'] as $key) {
+                $safe[$key] = is_int($failure[$key] ?? null)
+                    && $failure[$key] >= -2147483648 && $failure[$key] <= 4294967295 ? $failure[$key] : null;
+            }
+        }
         $this->probeFailure = $safe;
     }
 }
