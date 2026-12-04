@@ -1132,7 +1132,8 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
             . '$failureToken=if ($probeStage -eq \'QUERY\') { \'INSPECT_FAIL_QUERY\' } else { \'INSPECT_FAIL_LOOP\' };'
             . 'Write-Output ($failureToken+\'|HRESULT=\'+$hr+\'|NATIVE=\'+$native); exit 2 }';
         return orange_restore_step7_process_probe_result(orange_restore_step7_process_probe_capture(
-            ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '& { ' . $ps . ' }']
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '& { ' . $ps . ' }'],
+            5000
         ));
     } else {
         $available = is_dir('/proc');
