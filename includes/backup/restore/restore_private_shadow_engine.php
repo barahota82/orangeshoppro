@@ -1436,7 +1436,10 @@ function orange_restore_step7_job_probe_diagnostic(string $workRoot, string $job
     $available = $valid && $probe['inspection_available'];
     $result = ['inspection_available' => $available,
         'php_job_match' => $available && $probe['php_job_match'],
-        'db_job_match' => $available && $probe['db_job_match']];
+        'db_job_match' => $available && $probe['db_job_match'],
+        // Preserve uncertainty; no PIDs, command lines or process identities leave this projection.
+        'ownership_unresolved' => $available && is_bool($probe['ownership_unresolved'] ?? null)
+            ? $probe['ownership_unresolved'] : null];
     if ($available) { return $result; }
     $failure = is_array($probe['process_probe_failure'] ?? null) ? $probe['process_probe_failure'] : [];
     $category = $failure['category'] ?? null;
