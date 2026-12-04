@@ -636,6 +636,147 @@ function orange_restore_private_engine_init_ledger_read(string $workRoot, string
 }
 
 /**
+ * Distinguish a missing record from a record that cannot be read.
+ *
+ * @return array{present:bool,read_failed:bool,data:array<string,mixed>|null}
+ */
+function orange_restore_private_engine_read_json_file(string $path): array
+{
+    if (!is_file($path)) {
+        return ['present' => false, 'read_failed' => false, 'data' => null];
+    }
+    $raw = @file_get_contents($path);
+    if (!is_string($raw) || $raw === '') {
+        return ['present' => true, 'read_failed' => true, 'data' => null];
+    }
+    try {
+        $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+    } catch (Throwable) {
+        return ['present' => true, 'read_failed' => true, 'data' => null];
+    }
+    if (!is_array($decoded)) {
+        return ['present' => true, 'read_failed' => true, 'data' => null];
+    }
+
+    return ['present' => true, 'read_failed' => false, 'data' => $decoded];
+}
+
+/**
+ * Engine launch outcome from the existing init ledger and state file.
+ * Missing PID after START is unresolved. An unreadable state file is not PID 0.
+ *
+ * @return 'no_engine_record'|'pre_launch_failed'|'launch_unresolved'|'state_unreadable'|'process_proven_stopped'|'process_still_blocking'
+ */
+function orange_restore_private_engine_launch_disposition(string $workRoot, string $jobId): string
+{
+    $root = orange_restore_private_engine_root_path($workRoot, $jobId);
+    $ledgerObs = orange_restore_private_engine_read_json_file(
+        $root . DIRECTORY_SEPARATOR . ORANGE_RESTORE_PRIVATE_ENGINE_INIT_LEDGER_FILE
+    );
+    $stateObs = orange_restore_private_engine_read_json_file(
+        $root . DIRECTORY_SEPARATOR . ORANGE_RESTORE_PRIVATE_ENGINE_STATE_FILE
+    );
+    if (!empty($ledgerObs['read_failed']) || !empty($stateObs['read_failed'])) {
+        return 'state_unreadable';
+    }
+    $ledger = $ledgerObs['data'];
+    $state = $stateObs['data'];
+    if ($ledger === null && $state === null) {
+        return 'no_engine_record';
+    }
+    $launchStarted = is_array($ledger) && !empty($ledger['launch_started']);
+    $phase = is_array($ledger) ? (string) ($ledger['phase'] ?? '') : '';
+    if (!$launchStarted && in_array($phase, ['START', 'BOOTSTRAP', 'READY'], true)) {
+        $launchStarted = true;
+    }
+    $resolved = is_array($ledger) && !empty($ledger['resolved']);
+    // READY is a settled engine. FAILED is not: record_spawn_failure keeps
+    // launch_started when the result was lost. The phase name alone must not
+    // let an older attempt token prove that newer launch is absent.
+    $unresolvedLaunch = $launchStarted && !$resolved && $phase !== 'READY';
+    $storedPid = is_array($state) && array_key_exists('engine_pid', $state)
+        ? (int) $state['engine_pid']
+        : null;
+    $ledgerToken = is_array($ledger) ? trim((string) ($ledger['attempt_token'] ?? '')) : '';
+    $stateToken = is_array($state) ? trim((string) ($state['launch_attempt_token'] ?? '')) : '';
+    $pidBoundToLaunch = false;
+    if ($storedPid !== null && $storedPid > 0) {
+        if ($ledgerToken !== '' && $stateToken !== '' && hash_equals($ledgerToken, $stateToken)) {
+            $pidBoundToLaunch = true;
+        } elseif (!$unresolvedLaunch) {
+            // No newer unresolved launch: the stored pid is still this engine record.
+            $pidBoundToLaunch = true;
+        }
+    }
+    // An older engine pid must not prove that a newer launch, whose pid was not saved, is absent.
+    if ($storedPid !== null && $storedPid > 0 && $pidBoundToLaunch) {
+        $engineNeedles = function_exists('orange_restore_center_process_identity_needles')
+            ? orange_restore_center_process_identity_needles(['job_id' => $jobId], 'engine')
+            : [
+                strtolower($jobId),
+                strtolower(ORANGE_RESTORE_PRIVATE_ENGINE_DIRNAME),
+            ];
+        $inspect = orange_restore_private_engine_bounded_pid_inspect($storedPid, [
+            'expect_name_regex' => '^(mysqld|mariadbd)(\\.exe)?$',
+            'expect_cmdline_substrings' => $engineNeedles,
+        ]);
+        $status = (string) ($inspect['status'] ?? ORANGE_RESTORE_PE_PID_UNKNOWN);
+        if ($status === ORANGE_RESTORE_PE_PID_NOT_ALIVE_PROVEN
+            || $status === ORANGE_RESTORE_PE_PID_ALIVE_IDENTITY_MISMATCH) {
+            return 'process_proven_stopped';
+        }
+
+        return 'process_still_blocking';
+    }
+    if ($unresolvedLaunch || ($launchStarted && ($storedPid === null || $storedPid <= 0))) {
+        return 'launch_unresolved';
+    }
+    if (is_array($ledger) && !empty($ledger['terminal_failure'])) {
+        return 'pre_launch_failed';
+    }
+
+    return 'no_engine_record';
+}
+
+/**
+ * A claim array is not ownership evidence. Only a current, identified attempt is.
+ *
+ * @param array<string, mixed>|null $claim
+ */
+function orange_restore_step7_claim_attempt_is_authoritative(?array $claim): bool
+{
+    if (!is_array($claim) || (string) ($claim['state'] ?? '') === 'released') {
+        return false;
+    }
+    $phase = (string) ($claim['phase'] ?? '');
+    $schedulerPid = (int) ($claim['scheduler_pid'] ?? 0);
+    $enginePid = (int) ($claim['private_engine_pid'] ?? 0);
+    $launcherPid = (int) ($claim['launcher_pid'] ?? 0);
+    $workerPid = (int) ($claim['php_worker_pid'] ?? 0);
+    $attemptId = trim((string) ($claim['attempt_id'] ?? ''));
+
+    return match ($phase) {
+        'before_spawn' => $schedulerPid > 0,
+        'engine_prepared' => $enginePid > 0 || $schedulerPid > 0,
+        'spawned' => $launcherPid > 0 || $workerPid > 0 || $attemptId !== '',
+        'registered' => $workerPid > 0 && $attemptId !== '',
+        default => false,
+    };
+}
+
+function orange_restore_step7_probe_class_for_side(bool $matched, bool $ownershipUnresolved, bool $attemptAuthoritative): string
+{
+    if ($matched) {
+        return ORANGE_RESTORE_STEP7_PROC_MATCHED_ACTIVE;
+    }
+    if ($ownershipUnresolved && !$attemptAuthoritative) {
+        return ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE;
+    }
+
+    return ORANGE_RESTORE_STEP7_PROC_NO_JOB_SCOPED_FOUND;
+}
+
+/**
  * Atomic init-ledger write (temp + rename; never stores secrets/paths/PIDs/raw logs).
  *
  * @param array<string, mixed> $ledger
@@ -951,14 +1092,20 @@ function orange_restore_step7_process_probe_failure(array $capture): array
 /** @return array<string, mixed> */
 function orange_restore_step7_process_probe_result(array $capture): array
 {
-    $empty = ['inspection_available' => false, 'php_job_match' => false, 'db_job_match' => false];
+    $empty = [
+        'inspection_available' => false,
+        'php_job_match' => false,
+        'db_job_match' => false,
+        'ownership_unresolved' => false,
+    ];
     $lines = orange_restore_step7_process_probe_lines($capture);
-    if ($lines === null || array_diff($lines, ['MATCH_PHP', 'MATCH_DB']) !== []) {
+    if ($lines === null || array_diff($lines, ['MATCH_PHP', 'MATCH_DB', 'UNOWNED']) !== []) {
         return $empty + ['process_probe_failure' => orange_restore_step7_process_probe_failure($capture)];
     }
     return ['inspection_available' => true,
         'php_job_match' => in_array('MATCH_PHP', $lines, true),
-        'db_job_match' => in_array('MATCH_DB', $lines, true)];
+        'db_job_match' => in_array('MATCH_DB', $lines, true),
+        'ownership_unresolved' => in_array('UNOWNED', $lines, true)];
 }
 
 function orange_restore_step7_pid_probe_result(array $capture): string
@@ -1052,7 +1199,9 @@ function orange_restore_private_engine_bounded_pid_inspect(int $pid, array $expe
             if ($cl === '') {
                 return ORANGE_RESTORE_PE_PID_UNKNOWN;
             }
-            if (!str_contains($cl, $n)) {
+            $forward = str_replace('\\', '/', $n);
+            $backward = str_replace('/', '\\', $n);
+            if (!str_contains($cl, $n) && !str_contains($cl, $forward) && !str_contains($cl, $backward)) {
                 return ORANGE_RESTORE_PE_PID_ALIVE_IDENTITY_MISMATCH;
             }
         }
@@ -1098,7 +1247,8 @@ function orange_restore_private_engine_bounded_pid_inspect(int $pid, array $expe
         . 'if ([string]::IsNullOrWhiteSpace($nm) -or ($need.Count -gt 0 -and [string]::IsNullOrWhiteSpace($cl))) {'
         . 'Write-Output \'UNKNOWN\'; Write-Output \'DONE\'; exit 0 };'
         . '$match=($rx -eq \'\' -or $nm -match $rx); $cl=$cl.ToLowerInvariant();'
-        . 'foreach ($n in $need) { if (!$cl.Contains($n)) { $match=$false } };'
+        . 'foreach ($n in $need) { $fwd=$n.Replace([char]92,[char]47); $bwd=$n.Replace([char]47,[char]92);'
+        . 'if (-not ($cl.Contains($n) -or $cl.Contains($fwd) -or $cl.Contains($bwd))) { $match=$false } };'
         . 'if ($match) { Write-Output \'MATCH\' } else { Write-Output \'MISMATCH\' };'
         . 'Write-Output \'DONE\'; exit 0 } catch { Write-Output \'INSPECT_FAIL\'; exit 2 }';
     $remainingMs = $budgetMs - (int) round((microtime(true) - $started) * 1000);
@@ -1157,6 +1307,24 @@ function orange_restore_step7_process_inspection_available(): bool
 }
 
 /**
+ * Shared Windows classifier for the job-scoped probe.
+ * An empty command line is not evidence for this job and must not fail the scan:
+ * other sites on the same host often hide CommandLine. A process that belongs to
+ * this job is identified by its recorded PID, where an empty command line stays UNKNOWN.
+ */
+function orange_restore_step7_windows_job_process_classifier(): string
+{
+    return 'foreach ($p in @($rows)) {'
+        . '$cl=[string]$p.CommandLine;'
+        . 'if ([string]::IsNullOrWhiteSpace($cl)) { Write-Output \'UNOWNED\'; continue };'
+        . '$cl=$cl.ToLowerInvariant();'
+        . 'if (!$cl.Contains($needJob)) { continue };'
+        . 'if (!$cl.Contains($needDir) -and $cl -notlike \'*restore*shadow*\') { continue };'
+        . 'if ([string]$p.Name -match \'^php\') { Write-Output \'MATCH_PHP\' } else { Write-Output \'MATCH_DB\' }'
+        . '}';
+}
+
+/**
  * Narrow job-scoped process probe. Returns match counts only — never paths/PIDs/commands.
  *
  * @return array{inspection_available:bool,php_job_match:bool,db_job_match:bool}
@@ -1190,12 +1358,7 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
             . '$probeStage=\'QUERY\';'
             . 'try { $c=@(Get-CimInstance Win32_Process -Filter $filter -Property Name,CommandLine -OperationTimeoutSec '
             . ($diagnosticOnly ? 10 : 3) . ' -ErrorAction Stop); $probeStage=\'LOOP\';'
-            . 'foreach($p in $c) { $cl=[string]$p.CommandLine;'
-            . 'if ([string]::IsNullOrWhiteSpace($cl)) { Write-Output \'INSPECT_FAIL_COMMAND_LINE\'; exit 2 };'
-            . '$cl=$cl.ToLowerInvariant(); if (!$cl.Contains($needJob)) { continue };'
-            . 'if (!$cl.Contains($needDir) -and $cl -notlike \'*restore*shadow*\') { continue };'
-            . 'if ($p.Name -match \'^php\') { Write-Output \'MATCH_PHP\' }'
-            . 'else { Write-Output \'MATCH_DB\' } };'
+            . '$rows=$c; ' . orange_restore_step7_windows_job_process_classifier() . ';'
             . 'Write-Output \'DONE\'; exit 0 } catch {'
             . '$record=$_; $ex=$record.Exception; $hr=\'NULL\'; $native=\'NULL\';'
             . 'try { if ($null -ne $ex.HResult) { $n=[long]$ex.HResult;'
@@ -1337,6 +1500,7 @@ function orange_restore_private_engine_attempt_context(string $workRoot, string 
     $processProbeFailure = null;
     $phpClass = ORANGE_RESTORE_STEP7_PROC_METADATA_ABSENT_LEGACY;
     $claimPresent = false;
+    $claim = null;
     if (function_exists('orange_restore_center_worker_run_claim_path')
         && function_exists('orange_restore_center_read_run_claim')) {
         $claimPath = orange_restore_center_worker_run_claim_path($workRoot, $jobId, 'shadow_db');
@@ -1345,12 +1509,29 @@ function orange_restore_private_engine_attempt_context(string $workRoot, string 
             $claimPresent = true;
             $pid = (int) ($claim['pid'] ?? 0);
             $state = (string) ($claim['state'] ?? '');
-            if ($state === 'released' || $pid <= 0) {
+            $phase = (string) ($claim['phase'] ?? '');
+            $prelaunch = $state !== 'released' && in_array($phase, ['before_spawn', 'engine_prepared'], true);
+            if ($prelaunch && function_exists('orange_restore_center_claim_blocks_schedule')) {
+                $claimBlocks = orange_restore_center_claim_blocks_schedule($claim, $job, 'shadow_db');
+                if ($claimBlocks) {
+                    $phpClass = ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE;
+                } else {
+                    $phpClass = ORANGE_RESTORE_STEP7_PROC_METADATA_ABSENT_LEGACY;
+                }
+            } elseif ($state === 'released' || $pid <= 0) {
                 $phpClass = ORANGE_RESTORE_STEP7_PROC_METADATA_ABSENT_LEGACY;
             } else {
+                $phpNeedles = function_exists('orange_restore_center_process_identity_needles')
+                    ? orange_restore_center_process_identity_needles($claim, 'php')
+                    : [];
+                if ($phpNeedles === []) {
+                    $phpClass = ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE;
+                    $claimBlocks = true;
+                    $phpInspect = null;
+                } else {
                 $phpInspect = orange_restore_private_engine_bounded_pid_inspect($pid, [
                     'expect_name_regex' => '^(php)(\\.exe)?$',
-                    'expect_cmdline_substrings' => [strtolower($jobId)],
+                    'expect_cmdline_substrings' => $phpNeedles,
                 ]);
                 $phpClass = orange_restore_private_engine_liveness_class_from_pid_inspect(
                     (string) ($phpInspect['status'] ?? ORANGE_RESTORE_PE_PID_UNKNOWN),
@@ -1360,10 +1541,15 @@ function orange_restore_private_engine_attempt_context(string $workRoot, string 
                     $processProbeFailure = $phpInspect['process_probe_failure']
                         ?? orange_restore_step7_process_probe_failure([]);
                 }
-                if ($phpClass === ORANGE_RESTORE_STEP7_PROC_MATCHED_ACTIVE) {
-                    $claimBlocks = function_exists('orange_restore_center_claim_blocks_schedule')
-                        ? orange_restore_center_claim_blocks_schedule($claim, $job, 'shadow_db', true)
-                        : true;
+                if (function_exists('orange_restore_center_claim_blocks_schedule')
+                    && orange_restore_center_claim_blocks_schedule(
+                        $claim,
+                        $job,
+                        'shadow_db',
+                        $phpClass === ORANGE_RESTORE_STEP7_PROC_MATCHED_ACTIVE ? true : null
+                    )) {
+                    $claimBlocks = true;
+                }
                 }
             }
         }
@@ -1413,15 +1599,22 @@ function orange_restore_private_engine_attempt_context(string $workRoot, string 
                 $dbClass = ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE;
             }
         } else {
+            $attemptAuthoritative = orange_restore_step7_claim_attempt_is_authoritative(
+                is_array($claim) ? $claim : null
+            );
             if ($phpClass === ORANGE_RESTORE_STEP7_PROC_METADATA_ABSENT_LEGACY) {
-                $phpClass = !empty($probe['php_job_match'])
-                    ? ORANGE_RESTORE_STEP7_PROC_MATCHED_ACTIVE
-                    : ORANGE_RESTORE_STEP7_PROC_NO_JOB_SCOPED_FOUND;
+                $phpClass = orange_restore_step7_probe_class_for_side(
+                    !empty($probe['php_job_match']),
+                    !empty($probe['ownership_unresolved']),
+                    $attemptAuthoritative
+                );
             }
             if ($dbClass === ORANGE_RESTORE_STEP7_PROC_METADATA_ABSENT_LEGACY) {
-                $dbClass = !empty($probe['db_job_match'])
-                    ? ORANGE_RESTORE_STEP7_PROC_MATCHED_ACTIVE
-                    : ORANGE_RESTORE_STEP7_PROC_NO_JOB_SCOPED_FOUND;
+                $dbClass = orange_restore_step7_probe_class_for_side(
+                    !empty($probe['db_job_match']),
+                    !empty($probe['ownership_unresolved']),
+                    $attemptAuthoritative
+                );
             }
         }
     }
@@ -2364,6 +2557,46 @@ function orange_restore_private_engine_run_capture(
  *
  * @param list<string> $args
  */
+function orange_restore_private_engine_spawn_exception_keeps_launch(Throwable $e): bool
+{
+    return $e->getMessage() !== ORANGE_RESTORE_STEP7_PRIVATE_ENGINE_START_FAILED;
+}
+
+/**
+ * Shared spawn-failure record used by provision. Only an explicit pre-creation
+ * failure clears launch_started. A missing marker is not that proof.
+ *
+ * @param array<string, mixed> $ledgerBase
+ * @return array{ok:bool,code:string,engine_pid:int,ready:bool}
+ */
+function orange_restore_private_engine_record_spawn_failure(
+    string $workRoot,
+    string $jobId,
+    array $ledgerBase,
+    Throwable $e
+): array {
+    if (!orange_restore_private_engine_spawn_exception_keeps_launch($e)) {
+        $ledgerBase['launch_started'] = false;
+    }
+    $ledger = array_merge($ledgerBase, [
+        'phase' => 'FAILED',
+        'terminal_failure' => true,
+        'resolved' => false,
+        'safe_code' => ORANGE_RESTORE_STEP7_PRIVATE_ENGINE_START_FAILED,
+    ]);
+    try {
+        orange_restore_private_engine_init_ledger_write($workRoot, $jobId, $ledger);
+    } catch (Throwable) {
+    }
+
+    return [
+        'ok' => false,
+        'code' => ORANGE_RESTORE_STEP7_PRIVATE_ENGINE_START_FAILED,
+        'engine_pid' => 0,
+        'ready' => false,
+    ];
+}
+
 function orange_restore_private_engine_spawn_daemon(string $mysqld, array $args, string $errorLog): int
 {
     $normalizedArgs = [];
@@ -2391,15 +2624,32 @@ function orange_restore_private_engine_spawn_daemon(string $mysqld, array $args,
         foreach ($normalizedArgs as $a) {
             $psArgItems[] = "'" . str_replace("'", "''", $a) . "'";
         }
+        $psFile = rtrim(sys_get_temp_dir(), "\\/") . DIRECTORY_SEPARATOR
+            . 'orange_pse_spawn_' . bin2hex(random_bytes(4)) . '.ps1';
+        $marker = $psFile . '.started';
+        if (!is_file($mysqld)) {
+            throw new RuntimeException(ORANGE_RESTORE_STEP7_PRIVATE_ENGINE_START_FAILED);
+        }
+        $dropResult = !empty($GLOBALS['orange_restore_private_engine_spawn_drop_result'])
+            ? 'exit 3' . "\r\n"
+            : '';
+        $dropBeforeMarker = !empty($GLOBALS['orange_restore_private_engine_spawn_drop_before_marker'])
+            ? 'exit 4' . "\r\n"
+            : '';
+        $markerFail = !empty($GLOBALS['orange_restore_private_engine_spawn_marker_fail'])
+            ? 'exit 5' . "\r\n"
+            : '';
         $psBody = '$p = Start-Process -FilePath '
             . "'" . str_replace("'", "''", $mysqld) . "'"
             . ' -ArgumentList @(' . implode(',', $psArgItems) . ')'
             . ' -WindowStyle Hidden -PassThru' . "\r\n"
-            . 'if ($null -eq $p) { exit 1 }' . "\r\n"
+            . 'if ($null -eq $p -or [int]$p.Id -le 0) { exit 2 }' . "\r\n"
+            . $dropBeforeMarker
+            . $markerFail
+            . 'Set-Content -LiteralPath ' . "'" . str_replace("'", "''", $marker) . "'" . ' ([string]$p.Id)' . "\r\n"
+            . $dropResult
             . 'Write-Output $p.Id' . "\r\n"
             . 'exit 0' . "\r\n";
-        $psFile = rtrim(sys_get_temp_dir(), "\\/") . DIRECTORY_SEPARATOR
-            . 'orange_pse_spawn_' . bin2hex(random_bytes(4)) . '.ps1';
         if (@file_put_contents($psFile, $psBody) === false) {
             throw new RuntimeException(ORANGE_RESTORE_STEP7_PRIVATE_ENGINE_START_FAILED);
         }
@@ -2414,12 +2664,18 @@ function orange_restore_private_engine_spawn_daemon(string $mysqld, array $args,
         } finally {
             @unlink($psFile);
         }
-        if ($launchCode !== 0) {
+        $markerWritten = is_file($marker);
+        @unlink($marker);
+        $pid = isset($launchOut[0]) ? (int) trim((string) $launchOut[0]) : 0;
+        $explicitNoProcess = $launchCode === 2 && !$markerWritten;
+        if ($explicitNoProcess) {
             throw new RuntimeException(ORANGE_RESTORE_STEP7_PRIVATE_ENGINE_START_FAILED);
         }
-        $pid = isset($launchOut[0]) ? (int) trim((string) $launchOut[0]) : 0;
+        if ($launchCode !== 0 || $pid <= 0) {
+            throw new RuntimeException('STEP7_PRIVATE_ENGINE_START_RESULT_UNRESOLVED');
+        }
 
-        return $pid > 0 ? $pid : 0;
+        return $pid;
     }
 
     $cmdParts = [orange_restore_private_engine_shell_quote($mysqld)];
@@ -3118,6 +3374,7 @@ function orange_restore_private_engine_provision(
 
     // Bootstrap with networking disabled where supported, then open loopback-only.
     $ledgerBase['phase'] = 'START';
+    $ledgerBase['launch_started'] = true;
     orange_restore_private_engine_init_ledger_write($workRoot, $jobId, $ledgerBase);
     // Keep bootstrap flags conservative: unknown options abort MariaDB/MySQL startup.
     $bootstrapArgs = [
@@ -3141,15 +3398,10 @@ function orange_restore_private_engine_provision(
 
     try {
         $enginePid = orange_restore_private_engine_spawn_daemon($mysqld, $bootstrapArgs, $errorLog);
-    } catch (Throwable) {
-        return $failProvision(
-            $workRoot,
-            $jobId,
-            $ledgerBase,
-            'FAILED',
-            ORANGE_RESTORE_STEP7_PRIVATE_ENGINE_START_FAILED
-        );
+    } catch (Throwable $spawnError) {
+        return orange_restore_private_engine_record_spawn_failure($workRoot, $jobId, $ledgerBase, $spawnError);
     }
+    orange_restore_private_engine_init_ledger_write($workRoot, $jobId, $ledgerBase);
 
     $deadline = time() + 60;
     $up = false;
@@ -3313,6 +3565,7 @@ function orange_restore_private_engine_provision(
         orange_restore_private_engine_write_state($workRoot, $jobId, [
             'ready' => true,
             'engine_pid' => $pidFromFile > 0 ? $pidFromFile : $enginePid,
+            'launch_attempt_token' => (string) ($ledgerBase['attempt_token'] ?? ''),
             'loopback_only' => true,
             'port_bound' => true,
             'datadir_job_owned' => true,

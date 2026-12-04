@@ -30,7 +30,7 @@ require_once __DIR__ . '/restore_private_shadow_engine.php';
 require_once __DIR__ . '/restore_private_sql_import_policy.php';
 require_once __DIR__ . '/restore_private_engine_trace.php';
 
-const ORANGE_RESTORE_CENTER_ORCHESTRATOR_VERSION = '3B.4-rc-orchestrator-v10-attempt-contract';
+const ORANGE_RESTORE_CENTER_ORCHESTRATOR_VERSION = '3B.4-rc-orchestrator-v11-launch-bind';
 const ORANGE_RESTORE_CENTER_WORKER_LOCK_STALE_SECONDS = 21600;
 const ORANGE_RESTORE_CENTER_CLAIM_TRANSITION_GRACE_SECONDS = 120;
 /** Active-attempt class F: own pending after request must never look like a foreign ACTIVE. */
@@ -741,9 +741,18 @@ function orange_restore_center_diagnostic_attempt_context_readonly(string $workR
                 $claimBlocks = orange_restore_center_diagnostic_claim_busy_readonly($claim);
             } elseif (function_exists('orange_restore_private_engine_bounded_pid_inspect')
                 && function_exists('orange_restore_private_engine_liveness_class_from_pid_inspect')) {
+                $phpNeedles = orange_restore_center_process_identity_needles(
+                    is_array($claim) ? $claim : [],
+                    'php'
+                );
+                if ($phpNeedles === []) {
+                    $phpClass = ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE;
+                    $claimBlocks = true;
+                    $phpInspect = null;
+                } else {
                 $phpInspect = orange_restore_private_engine_bounded_pid_inspect($pid, [
                     'expect_name_regex' => '^(php)(\\.exe)?$',
-                    'expect_cmdline_substrings' => [strtolower($jobId)],
+                    'expect_cmdline_substrings' => $phpNeedles,
                 ]);
                 $phpClass = orange_restore_private_engine_liveness_class_from_pid_inspect(
                     (string) ($phpInspect['status'] ?? ORANGE_RESTORE_PE_PID_UNKNOWN),
@@ -760,6 +769,7 @@ function orange_restore_center_diagnostic_attempt_context_readonly(string $workR
                     if ($phpClass !== ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE) {
                         $phpClass = ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE;
                     }
+                }
                 }
             } else {
                 $live = orange_restore_center_diagnostic_pid_liveness($pid);
@@ -980,6 +990,191 @@ function orange_restore_center_assert_worker_stage_allowed(array $job, string $w
 }
 
 /**
+ * A launch record written before spawn still blocks when the scheduler or the
+ * private engine cannot be proven gone. Empty command lines stay unknown.
+ *
+ * @param array<string, mixed> $claim
+ */
+function orange_restore_center_prelaunch_claim_blocks(array $claim): bool
+{
+    $dead = defined('ORANGE_RESTORE_PE_PID_NOT_ALIVE_PROVEN')
+        ? ORANGE_RESTORE_PE_PID_NOT_ALIVE_PROVEN
+        : 'NOT_ALIVE_PROVEN';
+    $mismatch = defined('ORANGE_RESTORE_PE_PID_ALIVE_IDENTITY_MISMATCH')
+        ? ORANGE_RESTORE_PE_PID_ALIVE_IDENTITY_MISMATCH
+        : 'ALIVE_IDENTITY_MISMATCH';
+    $phase = (string) ($claim['phase'] ?? '');
+    $enginePid = (int) ($claim['private_engine_pid'] ?? 0);
+    $workRoot = (string) ($claim['work_root'] ?? '');
+    $jobId = (string) ($claim['job_id'] ?? '');
+    if ($enginePid <= 0 && $workRoot !== '' && $jobId !== ''
+        && function_exists('orange_restore_private_engine_load_state')) {
+        $state = orange_restore_private_engine_load_state($workRoot, $jobId);
+        if (is_array($state)) {
+            $enginePid = (int) ($state['engine_pid'] ?? 0);
+        }
+    }
+    if ($workRoot !== '' && $jobId !== '' && function_exists('orange_restore_center_worker_launch_cmd_path')) {
+        $launchCmd = orange_restore_center_worker_launch_cmd_path($workRoot, $jobId, (string) ($claim['worker'] ?? 'shadow_db'));
+        $startedAt = strtotime((string) ($claim['started_at'] ?? ''));
+        $launchMtime = is_file($launchCmd) ? @filemtime($launchCmd) : false;
+        if (is_file($launchCmd) && !orange_restore_center_launch_artifact_is_stale_bare($launchCmd)
+            && (int) ($claim['php_worker_pid'] ?? 0) <= 0
+            && ($startedAt === false || $launchMtime === false || $launchMtime >= ($startedAt - 2))) {
+            return true;
+        }
+    }
+    if ($workRoot !== '' && $jobId !== '' && function_exists('orange_restore_private_engine_launch_disposition')) {
+        $disposition = orange_restore_private_engine_launch_disposition($workRoot, $jobId);
+        if (in_array($disposition, ['launch_unresolved', 'state_unreadable', 'process_still_blocking'], true)) {
+            return true;
+        }
+        if (in_array($disposition, ['process_proven_stopped', 'pre_launch_failed', 'no_engine_record'], true)) {
+            if ($phase !== 'before_spawn') {
+                return false;
+            }
+            $enginePid = 0;
+        }
+    }
+    if ($phase === 'before_spawn' && $enginePid <= 0) {
+        $schedulerPid = (int) ($claim['scheduler_pid'] ?? 0);
+        if ($schedulerPid <= 0 || !function_exists('orange_restore_private_engine_bounded_pid_inspect')) {
+            return true;
+        }
+        $inspect = orange_restore_private_engine_bounded_pid_inspect($schedulerPid, [
+            'expect_name_regex' => '^(php|php-cgi)(\\.exe)?$',
+        ]);
+
+        return (string) ($inspect['status'] ?? '') !== $dead;
+    }
+    if ($enginePid <= 0 || !function_exists('orange_restore_private_engine_bounded_pid_inspect')) {
+        return true;
+    }
+    $needles = [];
+    if ($jobId !== '') {
+        $needles[] = strtolower($jobId);
+    }
+    if (defined('ORANGE_RESTORE_PRIVATE_ENGINE_DIRNAME')) {
+        $needles[] = strtolower(ORANGE_RESTORE_PRIVATE_ENGINE_DIRNAME);
+    }
+    $inspect = orange_restore_private_engine_bounded_pid_inspect($enginePid, [
+        'expect_name_regex' => '^(mysqld|mariadbd)(\\.exe)?$',
+        'expect_cmdline_substrings' => $needles,
+    ]);
+    $status = (string) ($inspect['status'] ?? '');
+
+    return $status !== $dead && $status !== $mismatch;
+}
+
+/**
+ * Identity needles follow the real launch command for this role.
+ * PHP: approved script path plus the --job argument. Launcher: this job's launch.cmd.
+ * MySQL/MariaDB: the private engine directory. The engine directory is not part of PHP or cmd argv.
+ *
+ * @param array<string, mixed> $claim
+ * @return list<string>
+ */
+function orange_restore_center_process_identity_needles(array $claim, string $role): array
+{
+    $jobId = trim((string) ($claim['job_id'] ?? ''));
+    if ($role === 'php') {
+        $script = trim((string) ($claim['script'] ?? ''));
+        if ($jobId === '' || $script === '') {
+            return [];
+        }
+
+        return [strtolower('--job=' . $jobId), strtolower($script)];
+    }
+    if ($role === 'launcher') {
+        $workRoot = trim((string) ($claim['work_root'] ?? ''));
+        $worker = trim((string) ($claim['worker'] ?? ''));
+        if ($workRoot === '' || $jobId === '' || $worker === ''
+            || !function_exists('orange_restore_center_worker_launch_cmd_path')) {
+            return [];
+        }
+
+        return [strtolower(orange_restore_center_worker_launch_cmd_path($workRoot, $jobId, $worker))];
+    }
+    if ($role === 'engine') {
+        if ($jobId === '' || !defined('ORANGE_RESTORE_PRIVATE_ENGINE_DIRNAME')) {
+            return [];
+        }
+
+        return [strtolower($jobId), strtolower((string) ORANGE_RESTORE_PRIVATE_ENGINE_DIRNAME)];
+    }
+
+    return [];
+}
+
+/**
+ * Name alone is not ownership. Mismatch does not block. Unknown or an incomplete
+ * identity contract stays blocking.
+ *
+ * @param array<string, mixed> $claim
+ */
+function orange_restore_center_identified_pid_blocks(int $pid, array $claim, string $nameRegex, string $role = 'php'): bool
+{
+    if ($role === 'php_or_launcher') {
+        return orange_restore_center_identified_pid_blocks($pid, $claim, '^(php|php-cgi)(\\.exe)?$', 'php')
+            || orange_restore_center_identified_pid_blocks($pid, $claim, '^(cmd|powershell)(\\.exe)?$', 'launcher');
+    }
+    if ($pid <= 0 || !function_exists('orange_restore_private_engine_bounded_pid_inspect')) {
+        return true;
+    }
+    $needles = orange_restore_center_process_identity_needles($claim, $role);
+    if ($needles === []) {
+        return true;
+    }
+    $inspect = orange_restore_private_engine_bounded_pid_inspect($pid, [
+        'expect_name_regex' => $nameRegex,
+        'expect_cmdline_substrings' => $needles,
+    ]);
+    $status = (string) ($inspect['status'] ?? '');
+    $dead = defined('ORANGE_RESTORE_PE_PID_NOT_ALIVE_PROVEN')
+        ? ORANGE_RESTORE_PE_PID_NOT_ALIVE_PROVEN
+        : 'NOT_ALIVE_PROVEN';
+    $mismatch = defined('ORANGE_RESTORE_PE_PID_ALIVE_IDENTITY_MISMATCH')
+        ? ORANGE_RESTORE_PE_PID_ALIVE_IDENTITY_MISMATCH
+        : 'ALIVE_IDENTITY_MISMATCH';
+
+    return $status !== $dead && $status !== $mismatch;
+}
+
+/**
+ * Launcher PID is not the PHP worker. Launcher exit leaves the attempt unresolved
+ * until the worker identity from bootstrap ack is proven stopped.
+ *
+ * @param array<string, mixed> $claim
+ */
+function orange_restore_center_spawned_claim_blocks(array $claim): bool
+{
+    $workerPid = (int) ($claim['php_worker_pid'] ?? 0);
+    $launcherPid = (int) ($claim['launcher_pid'] ?? 0);
+    if ($workerPid <= 0) {
+        if ((string) ($claim['worker'] ?? '') !== 'shadow_db') {
+            $track = $launcherPid > 0 ? $launcherPid : (int) ($claim['pid'] ?? 0);
+            if ($track <= 0 || !function_exists('orange_restore_private_engine_bounded_pid_inspect')) {
+                return true;
+            }
+            return orange_restore_center_identified_pid_blocks($track, $claim, '^(php|php-cgi|cmd|powershell)(\\.exe)?$', 'php_or_launcher');
+        }
+
+        return true;
+    }
+    if (!function_exists('orange_restore_private_engine_bounded_pid_inspect')) {
+        return true;
+    }
+    if (orange_restore_center_identified_pid_blocks($workerPid, $claim, '^(php|php-cgi)(\\.exe)?$', 'php')) {
+        return true;
+    }
+    if ($launcherPid > 0 && orange_restore_center_identified_pid_blocks($launcherPid, $claim, '^(cmd|powershell)(\\.exe)?$', 'launcher')) {
+        return true;
+    }
+
+    return false;
+}
+
+/**
  * Whether an existing claim must block a new schedule (job status + PID, not PID alone).
  *
  * @param array<string, mixed>|null $claim
@@ -992,6 +1187,13 @@ function orange_restore_center_claim_blocks_schedule(?array $claim, array $job, 
     }
     if ((string) ($claim['state'] ?? 'running') === 'released') {
         return false;
+    }
+    $phase = (string) ($claim['phase'] ?? '');
+    if (in_array($phase, ['spawned', 'registered'], true) && orange_restore_center_spawned_claim_blocks($claim)) {
+        return true;
+    }
+    if (in_array($phase, ['before_spawn', 'engine_prepared'], true) && (int) ($claim['pid'] ?? 0) <= 0) {
+        return orange_restore_center_prelaunch_claim_blocks($claim);
     }
 
     $status = (string) ($job['status'] ?? '');
@@ -1010,15 +1212,14 @@ function orange_restore_center_claim_blocks_schedule(?array $claim, array $job, 
     $pid = (int) ($claim['pid'] ?? 0);
     if ($knownAlive !== null) {
         $alive = $knownAlive;
-    } elseif ($workerKey === 'shadow_db') {
-        // Claims may briefly hold the launcher PID: only proven absence can release it.
-        // Unknown/denied inspection stays busy, with no unbounded tasklist fallback.
-        $inspect = function_exists('orange_restore_private_engine_bounded_pid_inspect')
-            ? orange_restore_private_engine_bounded_pid_inspect($pid)
-            : [];
-        $alive = ($inspect['status'] ?? '') !== 'NOT_ALIVE_PROVEN';
+    } elseif ($pid > 0) {
+        $name = $workerKey === 'shadow_db'
+            ? '^(php|php-cgi)(\\.exe)?$'
+            : '^(php|php-cgi|cmd|powershell)(\\.exe)?$';
+        $role = $workerKey === 'shadow_db' ? 'php' : 'php_or_launcher';
+        $alive = orange_restore_center_identified_pid_blocks($pid, $claim, $name, $role);
     } else {
-        $alive = orange_restore_center_process_alive($pid);
+        $alive = false;
     }
     $startedAt = strtotime((string) ($claim['started_at'] ?? ''));
     $age = $startedAt === false ? 0 : (time() - $startedAt);
@@ -1051,6 +1252,9 @@ function orange_restore_center_claim_blocks_schedule(?array $claim, array $job, 
     if ($failedStatus !== '' && $status === $failedStatus) {
         return false;
     }
+    if (in_array($phase, ['spawned', 'registered'], true) && $inSchedulable) {
+        return false;
+    }
 
     return $age < ORANGE_RESTORE_CENTER_CLAIM_TRANSITION_GRACE_SECONDS;
 }
@@ -1061,6 +1265,58 @@ function orange_restore_center_claim_blocks_schedule(?array $claim, array $job, 
  * @param array<string, mixed> $job
  * @return array<string, mixed>|null Active claim or null
  */
+/**
+ * After a spawned claim is left without a worker PID, adopt a matching bootstrap ack.
+ * An ack for another attempt, or one without a PID, is ignored.
+ *
+ * @param array<string, mixed> $claim
+ * @return array<string, mixed>
+ */
+function orange_restore_center_adopt_matching_bootstrap_ack(
+    string $workRoot,
+    string $jobId,
+    string $workerKey,
+    array $claim,
+    string $claimPath
+): array {
+    if ($workerKey !== 'shadow_db' || (string) ($claim['state'] ?? '') === 'released') {
+        return $claim;
+    }
+    if (!in_array((string) ($claim['phase'] ?? ''), ['spawned', 'engine_prepared'], true)
+        || (int) ($claim['php_worker_pid'] ?? 0) > 0) {
+        return $claim;
+    }
+    if (!function_exists('orange_restore_shadow_load_bootstrap_ack')) {
+        require_once __DIR__ . '/restore_shadow_db.php';
+    }
+    $ack = orange_restore_shadow_load_bootstrap_ack($workRoot, $jobId);
+    if (!is_array($ack)) {
+        return $claim;
+    }
+    if (empty($ack['ready'])) {
+        return $claim;
+    }
+    $ackJob = trim((string) ($ack['job_id'] ?? ''));
+    $ackAttempt = trim((string) ($ack['attempt_id'] ?? ''));
+    $claimAttempt = trim((string) ($claim['attempt_id'] ?? ''));
+    $ackPid = (int) ($ack['pid'] ?? 0);
+    if ($ackJob === '' || !hash_equals($ackJob, $jobId)
+        || $ackAttempt === '' || $claimAttempt === '' || !hash_equals($claimAttempt, $ackAttempt)
+        || $ackPid <= 0) {
+        return $claim;
+    }
+    $claim['php_worker_pid'] = $ackPid;
+    $claim['pid'] = $ackPid;
+    $claim['worker_identity'] = 'bootstrap_ack';
+    try {
+        orange_restore_center_write_run_claim($claimPath, $claim);
+    } catch (Throwable) {
+        // The in-memory identity still governs this reconciliation.
+    }
+
+    return $claim;
+}
+
 function orange_restore_center_reconcile_run_claim(
     string $workRoot,
     string $jobId,
@@ -1072,6 +1328,7 @@ function orange_restore_center_reconcile_run_claim(
     if ($claim === null) {
         return null;
     }
+    $claim = orange_restore_center_adopt_matching_bootstrap_ack($workRoot, $jobId, $workerKey, $claim, $claimPath);
     if (orange_restore_center_claim_blocks_schedule($claim, $job, $workerKey)) {
         return $claim;
     }
@@ -1181,7 +1438,13 @@ function orange_restore_center_spawn_detached_windows(
         }
     }
 
-    return ['pid' => $pid, 'launch_cmd' => $launchCmdPath];
+    return [
+        'pid' => $pid,
+        'launcher_pid' => $pid,
+        'worker_pid' => 0,
+        'worker_identity' => 'unresolved',
+        'launch_cmd' => $launchCmdPath,
+    ];
 }
 
 function orange_restore_center_powershell_quote(string $value): string
@@ -3446,6 +3709,10 @@ function orange_restore_center_run_worker(
     $pid = 0;
     $jobStatus = '';
     $attemptId = '';
+    $claimPath = '';
+    $claimBound = false;
+    $launchPhase = '';
+    $launchClaim = [];
 
     try {
         $relative = orange_restore_center_assert_worker_key($workerKey);
@@ -3472,7 +3739,7 @@ function orange_restore_center_run_worker(
         $mutex = orange_restore_center_acquire_schedule_mutex($workRoot, $jobId, $workerKey);
         $mutexHandle = $mutex['handle'];
 
-        // Atomic critical section: read job → stage validate → claim reconcile → spawn → claim write.
+        // Critical section: read job → stage → reconcile → bind launch claim → engine prep → spawn → register claim.
         $job = orange_restore_fw_read($workRoot, $jobId);
         $jobStatus = (string) ($job['status'] ?? '');
         orange_restore_center_assert_worker_stage_allowed($job, $workerKey);
@@ -3485,6 +3752,32 @@ function orange_restore_center_run_worker(
         // Retry must never reuse a prior failed attempt's launch.cmd (bare "php" leftover).
         orange_restore_center_discard_stale_launch_artifact($workRoot, $jobId, $workerKey);
 
+        // Bind the attempt before engine prep and before process creation.
+        // Absence of a later running claim is not proof that no worker exists.
+        $launchClaim = [
+            'job_id' => $jobId,
+            'worker' => $workerKey,
+            'script' => $relative,
+            'pid' => 0,
+            'php_worker_pid' => 0,
+            'private_engine_pid' => 0,
+            'scheduler_pid' => getmypid() ?: 0,
+            'state' => 'launching',
+            'phase' => 'before_spawn',
+            'started_at' => gmdate('c'),
+            'job_status_at_schedule' => $jobStatus,
+            'operator_username' => $operatorUsername,
+            'work_root' => $workRoot,
+            'log_name' => 'orchestrator_' . orange_restore_center_safe_worker_token($workerKey) . '.log',
+            'orchestrator_version' => ORANGE_RESTORE_CENTER_ORCHESTRATOR_VERSION,
+            'detached' => true,
+            'attempt_id' => '',
+            'bootstrap_acked' => false,
+        ];
+        orange_restore_center_write_run_claim($claimPath, $launchClaim);
+        $claimBound = true;
+        $launchPhase = 'before_spawn';
+
         $attemptId = '';
         $privateEnginePid = 0;
         if ($workerKey === 'shadow_db') {
@@ -3495,6 +3788,13 @@ function orange_restore_center_run_worker(
             $pre = orange_restore_center_shadow_pre_spawn_readiness($projectRoot, $workRoot, $jobId);
             $attemptId = (string) ($pre['attempt_id'] ?? '');
             $privateEnginePid = (int) ($pre['engine_pid'] ?? ($pre['readiness']['engine_pid'] ?? 0));
+            $launchClaim['attempt_id'] = $attemptId;
+            $launchClaim['private_engine_pid'] = $privateEnginePid;
+            if ($privateEnginePid > 0) {
+                $launchClaim['phase'] = 'engine_prepared';
+                $launchPhase = 'engine_prepared';
+            }
+            orange_restore_center_write_run_claim($claimPath, $launchClaim);
             if (empty($pre['ok'])) {
                 $preCode = (string) ($pre['code'] ?? ORANGE_RESTORE_STEP7_PRIVATE_ENGINE_PROVISION_FAILED);
                 if (!str_starts_with($preCode, 'STEP7_PRIVATE_ENGINE_')
@@ -3520,7 +3820,21 @@ function orange_restore_center_run_worker(
             $jobId,
             $workerKey
         );
-        $pid = (int) ($spawned['pid'] ?? 0);
+        $pid = (int) ($spawned['launcher_pid'] ?? $spawned['pid'] ?? 0);
+        $launchClaim['launcher_pid'] = $pid;
+        $launchClaim['pid'] = $pid;
+        $launchClaim['php_worker_pid'] = 0;
+        $launchClaim['worker_identity'] = 'unresolved';
+        $launchClaim['phase'] = 'spawned';
+        $launchClaim['state'] = 'launching';
+        $launchClaim['attempt_id'] = $attemptId;
+        $launchClaim['private_engine_pid'] = $privateEnginePid;
+        $launchPhase = 'spawned';
+        try {
+            orange_restore_center_write_run_claim($claimPath, $launchClaim);
+        } catch (Throwable $claimWriteError) {
+            throw new RuntimeException('restore_center_run_claim_write_failed', 0, $claimWriteError);
+        }
         $alive = $pid > 0 && orange_restore_center_process_alive($pid);
         if (!$alive) {
             // Windows launcher PID can exit while worker continues; spawn_detached already
@@ -3553,14 +3867,31 @@ function orange_restore_center_run_worker(
             }
             $bootstrapAcked = true;
             $attemptId = (string) ($await['attempt_id'] ?? $attemptId);
+            $ackRow = function_exists('orange_restore_shadow_load_bootstrap_ack')
+                ? orange_restore_shadow_load_bootstrap_ack($workRoot, $jobId)
+                : null;
+            $workerPid = is_array($ackRow) ? (int) ($ackRow['pid'] ?? 0) : 0;
+            $launchClaim['php_worker_pid'] = $workerPid > 0 ? $workerPid : 0;
+            $launchClaim['worker_identity'] = $workerPid > 0 ? 'bootstrap_ack' : 'unresolved';
+            if ($workerPid > 0) {
+                $launchClaim['pid'] = $workerPid;
+            }
+            $launchPhase = 'spawned';
+            try {
+                orange_restore_center_write_run_claim($claimPath, $launchClaim);
+            } catch (Throwable $claimWriteError) {
+                throw new RuntimeException('restore_center_run_claim_write_failed', 0, $claimWriteError);
+            }
         }
 
         $claim = [
             'job_id' => $jobId,
             'worker' => $workerKey,
             'script' => $relative,
-            'pid' => $pid,
-            'php_worker_pid' => $pid,
+            'pid' => (int) ($launchClaim['pid'] ?? $pid),
+            'launcher_pid' => (int) ($launchClaim['launcher_pid'] ?? $pid),
+            'php_worker_pid' => (int) ($launchClaim['php_worker_pid'] ?? 0),
+            'worker_identity' => (string) ($launchClaim['worker_identity'] ?? 'unresolved'),
             'private_engine_pid' => $workerKey === 'shadow_db' ? $privateEnginePid : 0,
             'state' => 'running',
             'started_at' => gmdate('c'),
@@ -3571,8 +3902,12 @@ function orange_restore_center_run_worker(
             'detached' => true,
             'attempt_id' => $attemptId,
             'bootstrap_acked' => $bootstrapAcked,
+            'phase' => 'registered',
+            'scheduler_pid' => (int) ($launchClaim['scheduler_pid'] ?? 0),
+            'work_root' => $workRoot,
         ];
         orange_restore_center_write_run_claim($claimPath, $claim);
+        $launchPhase = 'registered';
 
         orange_restore_fw_audit_append($workRoot, $jobId, [
             'event' => 'restore_center_worker_scheduled',
@@ -3589,6 +3924,18 @@ function orange_restore_center_run_worker(
         ]);
     } catch (Throwable $e) {
         $code = orange_restore_center_normalize_failure_code(trim($e->getMessage()));
+        if ($claimBound && $launchPhase === 'before_spawn' && $claimPath !== '' && $launchClaim !== []) {
+            try {
+                if (orange_restore_center_prelaunch_claim_blocks($launchClaim)) {
+                    $launchClaim['phase'] = 'engine_prepared';
+                    orange_restore_center_write_run_claim($claimPath, $launchClaim);
+                } else {
+                    orange_restore_center_clear_run_claim($claimPath, 'schedule_failed_before_spawn');
+                }
+            } catch (Throwable $ignoredClaim) {
+                // Keep the existing claim. A failed rewrite must not erase ownership.
+            }
+        }
         if ($code !== 'restore_center_worker_already_running') {
             try {
                 if ($jobStatus === '') {
