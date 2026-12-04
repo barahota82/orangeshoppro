@@ -377,6 +377,11 @@ function orange_restore_private_engine_parse_windows_image_path(string $raw): st
  */
 function orange_restore_private_engine_windows_service_executable_candidates(): array
 {
+    // All callers, including diagnostic trace collection, share this boundary.
+    // SCM/registry discovery executes commands and is forbidden during diagnostics.
+    if (!empty($GLOBALS['orange_restore_diagnostic_forbid_process_spawn'])) {
+        return [];
+    }
     if (PHP_OS_FAMILY !== 'Windows') {
         return [];
     }
