@@ -1357,7 +1357,7 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
             . '$filter="Name=\'php.exe\' OR Name=\'mysqld.exe\' OR Name=\'mariadbd.exe\'";'
             . '$probeStage=\'QUERY\';'
             . 'try { $c=@(Get-CimInstance Win32_Process -Filter $filter -Property Name,CommandLine -OperationTimeoutSec '
-            . ($diagnosticOnly ? 10 : 3) . ' -ErrorAction Stop); $probeStage=\'LOOP\';'
+            . '10 -ErrorAction Stop); $probeStage=\'LOOP\';'
             . '$rows=$c; ' . orange_restore_step7_windows_job_process_classifier() . ';'
             . 'Write-Output \'DONE\'; exit 0 } catch {'
             . '$record=$_; $ex=$record.Exception; $hr=\'NULL\'; $native=\'NULL\';'
@@ -1388,10 +1388,12 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
             . 'Write-Output ($failureToken+\'|HRESULT=\'+$hr+\'|NATIVE=\'+$native'
             . '+\'|RECORD=1|CATEGORY=\'+$category+\'|FQID=\'+$fqid+\'|KIND=\'+$kind'
             . '+\'|I1H=\'+$i1h+\'|I1N=\'+$i1n+\'|I2H=\'+$i2h+\'|I2N=\'+$i2n+\'|PROVIDER=\'+$provider); exit 2 }';
+        // Use the proven operator-probe budget for this same host-wide CIM query.
+        // The result still fails closed; bounded single-PID inspections keep their shorter cap.
         return orange_restore_step7_process_probe_result(orange_restore_step7_process_probe_capture(
             ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '& { ' . $ps . ' }'],
-            $diagnosticOnly ? 15000 : 5000,
-            $diagnosticOnly
+            15000,
+            true
         ));
     } else {
         $available = is_dir('/proc');
