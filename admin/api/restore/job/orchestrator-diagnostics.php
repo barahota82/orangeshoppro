@@ -170,7 +170,12 @@ if (ob_get_level() === 0) {
 require_once __DIR__ . '/../_bootstrap.php';
 require_once dirname(__DIR__, 4) . '/includes/backup/restore/restore_center_orchestrator.php';
 
-restore_admin_api_require_get();
+$processProbeOnly = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'POST';
+if ($processProbeOnly) {
+    restore_admin_api_require_post();
+} else {
+    restore_admin_api_require_get();
+}
 
 /** Static auto-deploy identity marker (no Git/env/paths; additive response only). */
 if (!defined('ORANGE_STEP7_DIAG_DEPLOY_SENTINEL')) {
@@ -244,7 +249,19 @@ try {
     $pdo = restore_admin_api_pdo();
     orange_restore_admin_require_view($admin, $pdo);
 
-    $jobId = trim((string) ($_GET['id'] ?? $_GET['job_id'] ?? ''));
+    $probeInput = [];
+    if ($processProbeOnly) {
+        $probeInput = restore_admin_api_json_body();
+        restore_admin_api_require_csrf($probeInput);
+        if (($probeInput['action'] ?? null) !== 'inspect_process_failure') {
+            orange_restore_diagnostic_api_structured_failure(
+                'STEP7_DIAGNOSTIC_ACTION_INVALID', 'طلب الفحص غير صالح.', 'request', '', 422
+            );
+        }
+    }
+    $jobId = trim((string) ($processProbeOnly
+        ? ($probeInput['job_id'] ?? '')
+        : ($_GET['id'] ?? $_GET['job_id'] ?? '')));
     if ($jobId === '' || !preg_match('/^[a-zA-Z0-9._-]+$/', $jobId)) {
         orange_restore_diagnostic_api_structured_failure(
             'STEP7_DIAGNOSTIC_JOB_NOT_FOUND',
@@ -309,6 +326,35 @@ try {
     // C2: auth + restore permission + job-access + request/job ID validation succeeded.
     $GLOBALS['orange_step7_diag_c2_authorized'] = true;
     $GLOBALS['orange_step7_diag_c2_job_id'] = $jobId;
+
+    // Explicit operator-only probe. Never falls through to readiness or scheduling.
+    // Old copies of this endpoint reject POST, making a mixed deployment fail closed.
+    if ($processProbeOnly) {
+        if (!function_exists('orange_restore_step7_process_probe_diagnostic_version')
+            || orange_restore_step7_process_probe_diagnostic_version() !== 1
+            || !function_exists('orange_restore_step7_job_probe_diagnostic')) {
+            orange_restore_diagnostic_api_structured_failure(
+                'STEP7_DIAGNOSTIC_PROBE_UNAVAILABLE', 'فحص التشغيل غير متاح في النسخة الحالية.',
+                'capability', $jobId, 503
+            );
+        }
+        $probe = orange_restore_step7_job_probe_diagnostic($workRoot, $jobId);
+        orange_restore_diagnostic_api_emit([
+            'success' => true,
+            'diagnostic_only' => true,
+            'read_only' => true,
+            'job_id' => $jobId,
+            'probe_completed' => ($probe['inspection_available'] ?? false) === true,
+            'process_probe' => $probe,
+            'execution_started' => false,
+            'scheduled' => false,
+            'production_touched' => false,
+            'step7_action_enabled' => false,
+            'ready_token' => '',
+            'csrf_token' => orange_backup_admin_csrf_token(),
+            'message' => 'اكتمل طلب الفحص فقط؛ لم تُشغَّل استعادة ولم تتغير حالة المهمة.',
+        ]);
+    }
 
     // Gate B: endpoint-local exception origin only (no shared helper / no instrumentation callback).
     // Single genuine diagnostic construction — helper invoked exactly once.
@@ -408,6 +454,8 @@ try {
             || !empty($readiness['step7_action_enabled']),
         'package_sql_certificate' => $cert,
         'diagnostics' => $diagnostics,
+        'process_probe_diagnostic_version' => function_exists('orange_restore_step7_process_probe_diagnostic_version')
+            ? orange_restore_step7_process_probe_diagnostic_version() : 0,
         'csrf_token' => orange_backup_admin_csrf_token(),
     ];
 

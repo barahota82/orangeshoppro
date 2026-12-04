@@ -815,6 +815,69 @@ function orange_restore_step7_process_probe_lines(array $capture): ?array
     return $lines;
 }
 
+/** Explicit capability for the diagnostic-only API; old engines must not silently substitute a start. */
+function orange_restore_step7_process_probe_diagnostic_version(): int
+{
+    return 1;
+}
+
+/** @return list<string> */
+function orange_restore_step7_process_probe_error_categories(): array
+{
+    return ['NotSpecified', 'OpenError', 'CloseError', 'DeviceError', 'DeadlockDetected',
+        'InvalidArgument', 'InvalidData', 'InvalidOperation', 'InvalidResult', 'InvalidType',
+        'MetadataError', 'NotImplemented', 'NotInstalled', 'ObjectNotFound', 'OperationStopped',
+        'OperationTimeout', 'SyntaxError', 'ParserError', 'PermissionDenied', 'ResourceBusy',
+        'ResourceExists', 'ResourceUnavailable', 'ReadError', 'WriteError', 'FromStdErr',
+        'SecurityError', 'ProtocolError', 'ConnectionError', 'AuthenticationError',
+        'LimitsExceeded', 'QuotaExceeded', 'NotEnabled', 'unknown'];
+}
+
+/** Strict public projection, also used after parsing the owned PowerShell protocol. */
+function orange_restore_step7_process_probe_safe_error_record(array $record): ?array
+{
+    if (!in_array($record['category'] ?? null, orange_restore_step7_process_probe_error_categories(), true)
+        || !in_array($record['exception_kind'] ?? null,
+            ['cim', 'timeout', 'unauthorized_access', 'com', 'win32', 'other'], true)) {
+        return null;
+    }
+    $safe = ['category' => $record['category'], 'exception_kind' => $record['exception_kind']];
+    foreach (['fqid_hresult', 'inner1_hresult', 'inner1_native', 'inner2_hresult', 'inner2_native', 'provider_error_code'] as $key) {
+        if (!array_key_exists($key, $record)) { return null; }
+        $value = $record[$key];
+        $minimum = $key === 'fqid_hresult' ? 0 : -2147483648;
+        if ($value !== null && (!is_int($value) || $value < $minimum || $value > 4294967295)) {
+            return null;
+        }
+        $safe[$key] = $value;
+    }
+    return $safe;
+}
+
+/** Parse one complete versioned suffix; malformed/unknown details never refine a failure. */
+function orange_restore_step7_process_probe_error_record(string $suffix): ?array
+{
+    if (strlen($suffix) > 1024) { return null; }
+    $keys = ['RECORD', 'CATEGORY', 'FQID', 'KIND', 'I1H', 'I1N', 'I2H', 'I2N', 'PROVIDER'];
+    $parts = explode('|', $suffix);
+    if (count($parts) !== count($keys)) { return null; }
+    $values = [];
+    foreach ($keys as $i => $key) {
+        $part = explode('=', $parts[$i], 2);
+        if (count($part) !== 2 || $part[0] !== $key) { return null; }
+        $values[$key] = $part[1];
+    }
+    if ($values['RECORD'] !== '1') { return null; }
+    $record = ['category' => $values['CATEGORY'], 'exception_kind' => $values['KIND']];
+    foreach (['FQID' => 'fqid_hresult', 'I1H' => 'inner1_hresult', 'I1N' => 'inner1_native',
+        'I2H' => 'inner2_hresult', 'I2N' => 'inner2_native', 'PROVIDER' => 'provider_error_code'] as $key => $name) {
+        $value = $values[$key];
+        if ($value !== 'NULL' && preg_match('/\A-?(?:0|[1-9][0-9]{0,9})\z/', $value) !== 1) { return null; }
+        $record[$name] = $value === 'NULL' ? null : (int) $value;
+    }
+    return orange_restore_step7_process_probe_safe_error_record($record);
+}
+
 /**
  * A failed probe's observed outcome only. Never expose capture text, paths, PIDs or argv.
  * Missing measurements stay null; this does not diagnose the underlying OS failure.
@@ -853,6 +916,13 @@ function orange_restore_step7_process_probe_failure(array $capture): array
         $lines = preg_split('/\r\n|\n|\r/', rtrim((string) ($capture['stdout'] ?? ''), "\r\n"));
         $token = is_array($lines) ? array_pop($lines) : null;
         if (is_array($lines) && array_diff($lines, ['MATCH_PHP', 'MATCH_DB']) === []) {
+            $errorRecord = null;
+            if (is_string($token) && ($recordOffset = strpos($token, '|RECORD=')) !== false) {
+                $errorRecord = orange_restore_step7_process_probe_error_record(substr($token, $recordOffset + 1));
+                $prefix = substr($token, 0, $recordOffset);
+                $token = $errorRecord !== null && (str_starts_with($prefix, 'INSPECT_FAIL_QUERY|')
+                    || str_starts_with($prefix, 'INSPECT_FAIL_LOOP|')) ? $prefix : '';
+            }
             if ($token === 'INSPECT_FAIL_COMMAND_LINE') {
                 $safe += ['probe_reason' => 'command_line_unavailable', 'hresult' => null, 'native_error_code' => null];
             } elseif (is_string($token) && preg_match(
@@ -869,6 +939,7 @@ function orange_restore_step7_process_probe_failure(array $capture): array
                 }
                 if (count($codes) === 2) {
                     $safe += ['probe_reason' => $parts[1] === 'QUERY' ? 'cim_query_exception' : 'process_scan_exception'] + $codes;
+                    if ($errorRecord !== null) { $safe['error_record'] = $errorRecord; }
                 }
             }
         }
@@ -1124,13 +1195,34 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
             . 'if ($p.Name -match \'^php\') { Write-Output \'MATCH_PHP\' }'
             . 'else { Write-Output \'MATCH_DB\' } };'
             . 'Write-Output \'DONE\'; exit 0 } catch {'
-            . '$ex=$_.Exception; $hr=\'NULL\'; $native=\'NULL\';'
+            . '$record=$_; $ex=$record.Exception; $hr=\'NULL\'; $native=\'NULL\';'
             . 'try { if ($null -ne $ex.HResult) { $n=[long]$ex.HResult;'
             . 'if ($n -ge -2147483648 -and $n -le 4294967295) { $hr=[string]$n } } } catch {};'
             . 'try { if ($null -ne $ex.NativeErrorCode) { $n=[long]$ex.NativeErrorCode;'
             . 'if ($n -ge -2147483648 -and $n -le 4294967295) { $native=[string]$n } } } catch {};'
+            . 'function OrangeProbeCode($v) { try { if ($null -eq $v) { return \'NULL\' }; $n=[long]$v;'
+            . 'if ($n -ge -2147483648 -and $n -le 4294967295) { return [string]$n } } catch {}; return \'NULL\' };'
+            . '$category=\'unknown\'; $fqid=\'NULL\'; $kind=\'other\';'
+            . '$i1h=\'NULL\'; $i1n=\'NULL\'; $i2h=\'NULL\'; $i2n=\'NULL\'; $provider=\'NULL\';'
+            . 'try { $cat=[string]$record.CategoryInfo.Category;'
+            . 'if (@(\'' . implode("','", orange_restore_step7_process_probe_error_categories()) . '\') -ccontains $cat) { $category=$cat };'
+            . 'if ([string]$record.FullyQualifiedErrorId -cmatch \'^HRESULT 0x([0-9A-Fa-f]{8}),Microsoft\\.Management\\.Infrastructure\\.CimCmdlets\\.GetCimInstanceCommand$\') {'
+            . '$fqid=[string][Convert]::ToUInt32($Matches[1],16) };'
+            . '$kind=switch -Exact ($ex.GetType().FullName) {'
+            . '\'Microsoft.Management.Infrastructure.CimException\' { \'cim\' }'
+            . '\'System.TimeoutException\' { \'timeout\' }'
+            . '\'System.UnauthorizedAccessException\' { \'unauthorized_access\' }'
+            . '\'System.Runtime.InteropServices.COMException\' { \'com\' }'
+            . '\'System.ComponentModel.Win32Exception\' { \'win32\' } default { \'other\' } };'
+            . '$i1=$ex.InnerException; if ($null -ne $i1) { $i1h=OrangeProbeCode $i1.HResult;'
+            . '$i1n=OrangeProbeCode $i1.NativeErrorCode; $i2=$i1.InnerException;'
+            . 'if ($null -ne $i2) { $i2h=OrangeProbeCode $i2.HResult; $i2n=OrangeProbeCode $i2.NativeErrorCode } };'
+            . 'if ($null -ne $ex.ErrorData) { $provider=OrangeProbeCode $ex.ErrorData.CimInstanceProperties[\'error_Code\'].Value }'
+            . '} catch {};'
             . '$failureToken=if ($probeStage -eq \'QUERY\') { \'INSPECT_FAIL_QUERY\' } else { \'INSPECT_FAIL_LOOP\' };'
-            . 'Write-Output ($failureToken+\'|HRESULT=\'+$hr+\'|NATIVE=\'+$native); exit 2 }';
+            . 'Write-Output ($failureToken+\'|HRESULT=\'+$hr+\'|NATIVE=\'+$native'
+            . '+\'|RECORD=1|CATEGORY=\'+$category+\'|FQID=\'+$fqid+\'|KIND=\'+$kind'
+            . '+\'|I1H=\'+$i1h+\'|I1N=\'+$i1n+\'|I2H=\'+$i2h+\'|I2N=\'+$i2n+\'|PROVIDER=\'+$provider); exit 2 }';
         return orange_restore_step7_process_probe_result(orange_restore_step7_process_probe_capture(
             ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '& { ' . $ps . ' }'],
             5000
@@ -1165,6 +1257,43 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
         'php_job_match' => $phpMatch,
         'db_job_match' => $dbMatch,
     ];
+}
+
+/** One explicit probe only, with a fixed public projection; never schedules or changes job state. */
+function orange_restore_step7_job_probe_diagnostic(string $workRoot, string $jobId): array
+{
+    $probe = orange_restore_step7_job_scoped_process_probe($workRoot, $jobId);
+    $valid = is_bool($probe['inspection_available'] ?? null) && is_bool($probe['php_job_match'] ?? null)
+        && is_bool($probe['db_job_match'] ?? null);
+    $available = $valid && $probe['inspection_available'];
+    $result = ['inspection_available' => $available,
+        'php_job_match' => $available && $probe['php_job_match'],
+        'db_job_match' => $available && $probe['db_job_match']];
+    if ($available) { return $result; }
+    $failure = is_array($probe['process_probe_failure'] ?? null) ? $probe['process_probe_failure'] : [];
+    $category = $failure['category'] ?? null;
+    $safe = ['category' => in_array($category, ['not_captured', 'not_started', 'stop_unconfirmed', 'timed_out',
+        'output_truncated', 'exit_nonzero', 'stderr_present', 'protocol_unusable'], true) ? $category : 'not_captured',
+        'outcome' => 'inspection_unavailable'];
+    foreach (['started', 'stop_confirmed', 'timed_out', 'output_truncated'] as $key) {
+        $safe[$key] = is_bool($failure[$key] ?? null) ? $failure[$key] : null;
+    }
+    $safe['exit_code'] = is_int($failure['exit_code'] ?? null) ? $failure['exit_code'] : null;
+    $safe['elapsed_ms'] = is_int($failure['elapsed_ms'] ?? null) && $failure['elapsed_ms'] >= 0 ? $failure['elapsed_ms'] : null;
+    if ($safe['category'] === 'exit_nonzero' && $safe['exit_code'] === 2 && $safe['started'] === true
+        && $safe['stop_confirmed'] === true && $safe['timed_out'] === false && $safe['output_truncated'] === false
+        && in_array($failure['probe_reason'] ?? null, ['command_line_unavailable', 'cim_query_exception', 'process_scan_exception'], true)) {
+        $safe['probe_reason'] = $failure['probe_reason'];
+        foreach (['hresult', 'native_error_code'] as $key) {
+            $safe[$key] = is_int($failure[$key] ?? null) && $failure[$key] >= -2147483648
+                && $failure[$key] <= 4294967295 ? $failure[$key] : null;
+        }
+        if ($safe['probe_reason'] !== 'command_line_unavailable' && is_array($failure['error_record'] ?? null)) {
+            $record = orange_restore_step7_process_probe_safe_error_record($failure['error_record']);
+            if ($record !== null) { $safe['error_record'] = $record; }
+        }
+    }
+    return $result + ['process_probe_failure' => $safe];
 }
 
 /**

@@ -660,6 +660,7 @@ body.rc-modal-open{overflow:hidden!important}
         </div>
         <div class="rc-modal-body" id="rc_orch_diag_body"></div>
         <div class="rc-modal-foot">
+            <button type="button" class="btn-secondary" id="rc_process_probe_btn" hidden>فحص سبب تعذر التشغيل</button>
             <button type="button" class="btn-secondary" id="rc_orch_diag_close">إغلاق</button>
         </div>
     </div>
@@ -1575,6 +1576,39 @@ body.rc-modal-open{overflow:hidden!important}
 
     /** In-flight diagnostic (read-only) — prevent double-click / Enter duplicate. */
     let rcDiagnosticInFlight = false;
+    let rcProcessProbeInFlight = false;
+
+    async function inspectProcessFailure(jobId) {
+        if (!jobId || rcProcessProbeInFlight || state.busy) return;
+        rcProcessProbeInFlight = true;
+        const btn = el('rc_process_probe_btn');
+        btn.disabled = true;
+        setBusy(true, 'جاري فحص سبب تعذر التشغيل فقط…');
+        try {
+            const j = await apiPost('job/orchestrator-diagnostics.php', {
+                action: 'inspect_process_failure', job_id: jobId, csrf_token: state.csrf
+            });
+            if (j.csrf_token) state.csrf = j.csrf_token;
+            if (j.diagnostic_only !== true || j.execution_started !== false
+                || j.scheduled !== false || j.production_touched !== false
+                || j.step7_action_enabled !== false || j.ready_token !== '') {
+                throw new Error('استجابة فحص غير متوقعة؛ لم تُطلب إعادة التشغيل.');
+            }
+            el('rc_orch_diag_body').innerHTML = '<p>' + esc(j.message || '') + '</p>'
+                + '<pre id="rc_process_probe_result" class="rc-pre" style="white-space:pre-wrap;direction:ltr;">'
+                + esc(JSON.stringify({
+                    diagnostic_only: true, probe_completed: j.probe_completed === true,
+                    process_probe: j.process_probe || {}, execution_started: false,
+                    scheduled: false, production_touched: false
+                }, null, 2)) + '</pre>';
+        } catch (e) {
+            showRcJourneyInlineMessage(e.message || 'تعذر إكمال فحص التشغيل.');
+        } finally {
+            rcProcessProbeInFlight = false;
+            btn.disabled = false;
+            setBusy(false);
+        }
+    }
 
     async function openOrchestratorDiagnostics(jobId) {
         if (!jobId) throw new Error('معرّف المهمة غير صالح');
@@ -1582,6 +1616,8 @@ body.rc-modal-open{overflow:hidden!important}
             return;
         }
         rcDiagnosticInFlight = true;
+        el('rc_process_probe_btn').hidden = true;
+        el('rc_process_probe_btn').dataset.id = '';
         document.querySelectorAll('.rc-orch-diag').forEach(function (btn) {
             try { btn.disabled = true; } catch (eDis) { /* ignore */ }
         });
@@ -1626,6 +1662,10 @@ body.rc-modal-open{overflow:hidden!important}
             }
             el('rc_orch_diag_title').textContent = 'تشخيص تشغيل مراحل الاسترداد — ' + jobId;
             el('rc_orch_diag_body').innerHTML = formatOrchestratorDiagnostics(diag);
+            if (j.process_probe_diagnostic_version === 1) {
+                el('rc_process_probe_btn').dataset.id = jobId;
+                el('rc_process_probe_btn').hidden = false;
+            }
             const copyBtn = el('rc_private_engine_trace_copy');
             const reportBox = el('rc_private_engine_trace_report');
             if (copyBtn && reportBox) {
@@ -3447,6 +3487,10 @@ body.rc-modal-open{overflow:hidden!important}
         }
         if (t.id === 'rc_orch_diag_close') {
             closeRcModal('rc_orch_diag_modal');
+            return;
+        }
+        if (t.id === 'rc_process_probe_btn') {
+            await inspectProcessFailure(t.dataset.id || '');
             return;
         }
         if (t.classList.contains('rc-orch-diag')) {
