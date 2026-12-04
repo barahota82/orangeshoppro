@@ -702,7 +702,7 @@ const ORANGE_RESTORE_PE_PID_UNKNOWN = 'UNKNOWN';
  * @param list<string> $command
  * @return array<string, mixed>
  */
-function orange_restore_step7_process_probe_capture(array $command, int $budgetMs = 2000): array
+function orange_restore_step7_process_probe_capture(array $command, int $budgetMs = 2000, bool $diagnosticOnly = false): array
 {
     $result = ['started' => false, 'exit_code' => -1, 'stdout' => '', 'stderr' => '',
         'timed_out' => false, 'stop_confirmed' => false, 'output_truncated' => false];
@@ -724,7 +724,8 @@ function orange_restore_step7_process_probe_capture(array $command, int $budgetM
     }
     $process = null;
     $started = hrtime(true);
-    $deadline = $started + min($budgetMs, 5000) * 1000000;
+    // Only the explicit diagnostic profile receives the longer ceiling; ordinary/PID probes retain their cap.
+    $deadline = $started + min($budgetMs, $diagnosticOnly ? 15000 : 5000) * 1000000;
     try {
         $process = @proc_open($command, [
             0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'],
@@ -1160,7 +1161,7 @@ function orange_restore_step7_process_inspection_available(): bool
  *
  * @return array{inspection_available:bool,php_job_match:bool,db_job_match:bool}
  */
-function orange_restore_step7_job_scoped_process_probe(string $workRoot, string $jobId): array
+function orange_restore_step7_job_scoped_process_probe(string $workRoot, string $jobId, bool $diagnosticOnly = false): array
 {
     $empty = ['inspection_available' => false, 'php_job_match' => false, 'db_job_match' => false];
     if (!empty($GLOBALS['orange_restore_diagnostic_forbid_process_spawn'])
@@ -1187,7 +1188,8 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
             . '$needDir=' . $psQuote($dirNeedle) . ';'
             . '$filter="Name=\'php.exe\' OR Name=\'mysqld.exe\' OR Name=\'mariadbd.exe\'";'
             . '$probeStage=\'QUERY\';'
-            . 'try { $c=@(Get-CimInstance Win32_Process -Filter $filter -Property Name,CommandLine -OperationTimeoutSec 3 -ErrorAction Stop); $probeStage=\'LOOP\';'
+            . 'try { $c=@(Get-CimInstance Win32_Process -Filter $filter -Property Name,CommandLine -OperationTimeoutSec '
+            . ($diagnosticOnly ? 10 : 3) . ' -ErrorAction Stop); $probeStage=\'LOOP\';'
             . 'foreach($p in $c) { $cl=[string]$p.CommandLine;'
             . 'if ([string]::IsNullOrWhiteSpace($cl)) { Write-Output \'INSPECT_FAIL_COMMAND_LINE\'; exit 2 };'
             . '$cl=$cl.ToLowerInvariant(); if (!$cl.Contains($needJob)) { continue };'
@@ -1225,7 +1227,8 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
             . '+\'|I1H=\'+$i1h+\'|I1N=\'+$i1n+\'|I2H=\'+$i2h+\'|I2N=\'+$i2n+\'|PROVIDER=\'+$provider); exit 2 }';
         return orange_restore_step7_process_probe_result(orange_restore_step7_process_probe_capture(
             ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '& { ' . $ps . ' }'],
-            5000
+            $diagnosticOnly ? 15000 : 5000,
+            $diagnosticOnly
         ));
     } else {
         $available = is_dir('/proc');
@@ -1262,7 +1265,7 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
 /** One explicit probe only, with a fixed public projection; never schedules or changes job state. */
 function orange_restore_step7_job_probe_diagnostic(string $workRoot, string $jobId): array
 {
-    $probe = orange_restore_step7_job_scoped_process_probe($workRoot, $jobId);
+    $probe = orange_restore_step7_job_scoped_process_probe($workRoot, $jobId, true);
     $valid = is_bool($probe['inspection_available'] ?? null) && is_bool($probe['php_job_match'] ?? null)
         && is_bool($probe['db_job_match'] ?? null);
     $available = $valid && $probe['inspection_available'];
