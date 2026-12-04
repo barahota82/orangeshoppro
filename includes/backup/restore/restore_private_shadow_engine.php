@@ -1187,7 +1187,7 @@ function orange_restore_step7_job_scoped_process_probe(string $workRoot, string 
             . '$needDir=' . $psQuote($dirNeedle) . ';'
             . '$filter="Name=\'php.exe\' OR Name=\'mysqld.exe\' OR Name=\'mariadbd.exe\'";'
             . '$probeStage=\'QUERY\';'
-            . 'try { $c=@(Get-CimInstance Win32_Process -Filter $filter -OperationTimeoutSec 3 -ErrorAction Stop); $probeStage=\'LOOP\';'
+            . 'try { $c=@(Get-CimInstance Win32_Process -Filter $filter -Property Name,CommandLine -OperationTimeoutSec 3 -ErrorAction Stop); $probeStage=\'LOOP\';'
             . 'foreach($p in $c) { $cl=[string]$p.CommandLine;'
             . 'if ([string]::IsNullOrWhiteSpace($cl)) { Write-Output \'INSPECT_FAIL_COMMAND_LINE\'; exit 2 };'
             . '$cl=$cl.ToLowerInvariant(); if (!$cl.Contains($needJob)) { continue };'
