@@ -96,7 +96,14 @@ try {
         // attach_verified_schedule already converts claim-active to idempotent success.
         // Remaining ACTIVE here means a true control conflict before request acceptance.
         $safe = orange_restore_center_step7_operator_reason_ar($safeCode);
-        json_response([
+        $probeFailure = $safeCode === ORANGE_RESTORE_STEP7_PROCESS_INSPECTION_UNAVAILABLE
+            && $e instanceof OrangeRestoreStep7ProcessInspectionException ? $e->probeFailure : null;
+        if ($probeFailure !== null) {
+            $safe .= ' [probe=' . $probeFailure['category']
+                . '; elapsed_ms=' . ($probeFailure['elapsed_ms'] ?? 'unknown')
+                . '; exit=' . ($probeFailure['exit_code'] ?? 'unknown') . ']';
+        }
+        $response = [
             'success' => false,
             'code' => $safeCode,
             'internal_code' => str_starts_with($code, 'STEP7_') ? $safeCode : $code,
@@ -107,7 +114,11 @@ try {
             'cli_needed' => false,
             'cli_command' => '',
             'csrf_token' => orange_backup_admin_csrf_token(),
-        ], $status);
+        ];
+        if ($probeFailure !== null) {
+            $response['process_probe_failure'] = $probeFailure;
+        }
+        json_response($response, $status);
     }
     $safe = function_exists('orange_restore_shadow_operator_message_ar')
         ? orange_restore_shadow_operator_message_ar($code)

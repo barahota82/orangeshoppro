@@ -2336,6 +2336,32 @@ function orange_restore_center_step7_mutation_readiness(
     ];
 }
 
+/** Carries only request-local, allowlisted failure facts through the existing error path. */
+final class OrangeRestoreStep7ProcessInspectionException extends RuntimeException
+{
+    public readonly array $probeFailure;
+
+    public function __construct(array $failure)
+    {
+        parent::__construct(ORANGE_RESTORE_STEP7_PROCESS_INSPECTION_UNAVAILABLE);
+        $category = $failure['category'] ?? null;
+        $safe = [
+            'category' => in_array($category, [
+                'not_captured', 'not_started', 'stop_unconfirmed', 'timed_out',
+                'output_truncated', 'exit_nonzero', 'stderr_present', 'protocol_unusable',
+            ], true) ? $category : 'not_captured',
+            'outcome' => 'inspection_unavailable',
+        ];
+        foreach (['started', 'stop_confirmed', 'timed_out', 'output_truncated'] as $key) {
+            $safe[$key] = is_bool($failure[$key] ?? null) ? $failure[$key] : null;
+        }
+        $safe['exit_code'] = is_int($failure['exit_code'] ?? null) ? $failure['exit_code'] : null;
+        $safe['elapsed_ms'] = is_int($failure['elapsed_ms'] ?? null) && $failure['elapsed_ms'] >= 0
+            ? $failure['elapsed_ms'] : null;
+        $this->probeFailure = $safe;
+    }
+}
+
 /**
  * @throws RuntimeException when Step7 mutation must be rejected (no pending/attempt).
  */
@@ -2349,6 +2375,10 @@ function orange_restore_center_assert_step7_mutation_ready(
         return;
     }
     $code = (string) ($gate['code'] ?? ORANGE_RESTORE_STEP7_NOT_READY_MUTATION_REJECTED);
+    if ($code === ORANGE_RESTORE_STEP7_PROCESS_INSPECTION_UNAVAILABLE) {
+        $failure = $gate['retry_preflight']['attempt_context']['process_probe_failure'] ?? null;
+        throw new OrangeRestoreStep7ProcessInspectionException(is_array($failure) ? $failure : []);
+    }
     throw new RuntimeException($code !== '' ? $code : ORANGE_RESTORE_STEP7_NOT_READY_MUTATION_REJECTED);
 }
 

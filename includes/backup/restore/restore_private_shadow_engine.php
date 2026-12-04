@@ -815,13 +815,48 @@ function orange_restore_step7_process_probe_lines(array $capture): ?array
     return $lines;
 }
 
-/** @return array{inspection_available:bool,php_job_match:bool,db_job_match:bool} */
+/**
+ * A failed probe's observed outcome only. Never expose capture text, paths, PIDs or argv.
+ * Missing measurements stay null; this does not diagnose the underlying OS failure.
+ *
+ * @return array<string, mixed>
+ */
+function orange_restore_step7_process_probe_failure(array $capture): array
+{
+    if ($capture === []) {
+        $category = 'not_captured';
+    } elseif (($capture['started'] ?? false) !== true) {
+        $category = 'not_started';
+    } elseif (($capture['stop_confirmed'] ?? false) !== true) {
+        $category = 'stop_unconfirmed';
+    } elseif (($capture['timed_out'] ?? true) !== false) {
+        $category = 'timed_out';
+    } elseif (($capture['output_truncated'] ?? false) !== false) {
+        $category = 'output_truncated';
+    } elseif (($capture['exit_code'] ?? -1) !== 0) {
+        $category = 'exit_nonzero';
+    } elseif (trim((string) ($capture['stderr'] ?? '')) !== '') {
+        $category = 'stderr_present';
+    } else {
+        $category = 'protocol_unusable';
+    }
+    $safe = ['category' => $category, 'outcome' => 'inspection_unavailable'];
+    foreach (['started', 'stop_confirmed', 'timed_out', 'output_truncated'] as $key) {
+        $safe[$key] = is_bool($capture[$key] ?? null) ? $capture[$key] : null;
+    }
+    $safe['exit_code'] = is_int($capture['exit_code'] ?? null) ? $capture['exit_code'] : null;
+    $safe['elapsed_ms'] = is_int($capture['elapsed_ms'] ?? null) && $capture['elapsed_ms'] >= 0
+        ? $capture['elapsed_ms'] : null;
+    return $safe;
+}
+
+/** @return array<string, mixed> */
 function orange_restore_step7_process_probe_result(array $capture): array
 {
     $empty = ['inspection_available' => false, 'php_job_match' => false, 'db_job_match' => false];
     $lines = orange_restore_step7_process_probe_lines($capture);
     if ($lines === null || array_diff($lines, ['MATCH_PHP', 'MATCH_DB']) !== []) {
-        return $empty;
+        return $empty + ['process_probe_failure' => orange_restore_step7_process_probe_failure($capture)];
     }
     return ['inspection_available' => true,
         'php_job_match' => in_array('MATCH_PHP', $lines, true),
@@ -974,7 +1009,11 @@ function orange_restore_private_engine_bounded_pid_inspect(int $pid, array $expe
         $remainingMs
     );
     $status = orange_restore_step7_pid_probe_result($capture);
-    return $finish($status, $status !== ORANGE_RESTORE_PE_PID_UNKNOWN);
+    $result = $finish($status, $status !== ORANGE_RESTORE_PE_PID_UNKNOWN);
+    if ($status === ORANGE_RESTORE_PE_PID_UNKNOWN) {
+        $result['process_probe_failure'] = orange_restore_step7_process_probe_failure($capture);
+    }
+    return $result;
 }
 
 /**
@@ -1128,6 +1167,7 @@ function orange_restore_private_engine_attempt_context(string $workRoot, string 
         : 'shadow_restore_ready');
 
     $claimBlocks = false;
+    $processProbeFailure = null;
     $phpClass = ORANGE_RESTORE_STEP7_PROC_METADATA_ABSENT_LEGACY;
     $claimPresent = false;
     if (function_exists('orange_restore_center_worker_run_claim_path')
@@ -1149,6 +1189,10 @@ function orange_restore_private_engine_attempt_context(string $workRoot, string 
                     (string) ($phpInspect['status'] ?? ORANGE_RESTORE_PE_PID_UNKNOWN),
                     false
                 );
+                if ($phpClass === ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE) {
+                    $processProbeFailure = $phpInspect['process_probe_failure']
+                        ?? orange_restore_step7_process_probe_failure([]);
+                }
                 if ($phpClass === ORANGE_RESTORE_STEP7_PROC_MATCHED_ACTIVE) {
                     $claimBlocks = function_exists('orange_restore_center_claim_blocks_schedule')
                         ? orange_restore_center_claim_blocks_schedule($claim, $job, 'shadow_db', true)
@@ -1178,6 +1222,10 @@ function orange_restore_private_engine_attempt_context(string $workRoot, string 
             && $engineHealthy) {
             $dbClass = ORANGE_RESTORE_STEP7_PROC_MATCHED_ACTIVE;
         }
+        if ($dbClass === ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE && $processProbeFailure === null) {
+            $processProbeFailure = $dbInspect['process_probe_failure']
+                ?? orange_restore_step7_process_probe_failure([]);
+        }
     } elseif (is_array($state) && !empty($state['ready']) && $engineHealthy) {
         $dbClass = ORANGE_RESTORE_STEP7_PROC_MATCHED_ACTIVE;
     }
@@ -1188,6 +1236,9 @@ function orange_restore_private_engine_attempt_context(string $workRoot, string 
     if ($needLegacyProbe) {
         $probe = orange_restore_step7_job_scoped_process_probe($workRoot, $jobId);
         if (!$probe['inspection_available']) {
+            // Prefer the actual capture when a legacy scan was required; never reuse request-global evidence.
+            $processProbeFailure = $probe['process_probe_failure'] ?? $processProbeFailure
+                ?? orange_restore_step7_process_probe_failure([]);
             if ($phpClass === ORANGE_RESTORE_STEP7_PROC_METADATA_ABSENT_LEGACY) {
                 $phpClass = ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE;
             }
@@ -1293,6 +1344,7 @@ function orange_restore_private_engine_attempt_context(string $workRoot, string 
         'process_inspection_available' => !empty($probe['inspection_available'])
             || ($phpClass !== ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE
                 && $dbClass !== ORANGE_RESTORE_STEP7_PROC_INSPECTION_UNAVAILABLE),
+        'process_probe_failure' => $processProbeFailure,
         'step8_depends_on_datadir' => $step8Depends,
         'job_status' => $status,
         'claim_present' => $claimPresent,
